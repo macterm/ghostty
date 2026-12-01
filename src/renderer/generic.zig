@@ -2414,11 +2414,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// (`renderer.Zoom.view`). A frame that was drawn before a
         /// `Surface.setZoom` and shows after it has the zoom before it.
         ///
-        /// Exact for the thread the layer's contents change on (the main
-        /// thread on macOS). A host that reads it there, when the contents
-        /// change, can set a transform on the layer in the same Core
-        /// Animation transaction as the frame. Takes only the lock that
-        /// guards the frames (see `PresentedRegions`).
+        /// The layer's contents change on the main thread on macOS. Read
+        /// there, when the contents change, this is the zoom of the new
+        /// frame, and a host can set a layer transform in the same Core
+        /// Animation transaction. A graphics API with no `shownTarget`
+        /// (OpenGL) gives the zoom of the frame presented last. Takes only
+        /// the lock that guards the frames (see `PresentedRegions`).
         pub fn zoomShown(self: *Self) renderer.Zoom.View {
             const shown: usize = if (@hasDecl(GraphicsAPI, "shownTarget"))
                 self.api.shownTarget()

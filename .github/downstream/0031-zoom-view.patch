@@ -1,6 +1,6 @@
-From 7e5c6e245526ac639f8b77743742f8cdc75d824b Mon Sep 17 00:00:00 2001
+From a072af4e7cf33d85a31304490047561aeaddf75f Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
-Date: Mon, 30 Nov 2026 19:23:46 -0500
+Date: Mon, 30 Nov 2026 19:29:42 -0500
 Subject: [PATCH] surface: give the host the drawn zoom and the zoom of the
  frame on screen
 
@@ -23,11 +23,11 @@ frame that IOSurfaceLayer.setSurface just set.
  src/Surface.zig          |  15 ++++++
  src/apprt/embedded.zig   |  55 ++++++++++++++++++++-
  src/renderer/Zoom.zig    |  24 ++++++++++
- src/renderer/generic.zig | 100 +++++++++++++++++++++++++++++++++++----
- 5 files changed, 214 insertions(+), 10 deletions(-)
+ src/renderer/generic.zig | 101 +++++++++++++++++++++++++++++++++++----
+ 5 files changed, 215 insertions(+), 10 deletions(-)
 
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 34a0dd872..8b34a1b46 100644
+index 34a0dd872..fa7fa8fdb 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
 @@ -576,6 +576,16 @@ typedef struct {
@@ -52,10 +52,9 @@ index 34a0dd872..8b34a1b46 100644
                                            double pan_x,
                                            double pan_y);
 +// The zoom that these values of ghostty_surface_set_zoom draw with on the
-+// surface at its size now: the whole-pixel cells, and the move of less than
-+// one pixel that puts the first cell on a whole pixel. Sets nothing. A layer
-+// transform made from it puts the picture where the sharp frame draws it.
-+// Call it on the main thread.
++// surface at its size now. It has the whole-pixel cells. It also has the move
++// of less than one pixel that puts the first cell on a whole pixel. This
++// function sets nothing. Call it on the main thread.
 +GHOSTTY_API ghostty_surface_zoom_view_s
 +ghostty_surface_zoom_view(ghostty_surface_t,
 +                          double scale,
@@ -68,7 +67,8 @@ index 34a0dd872..8b34a1b46 100644
 +// has the zoom before it. libghostty sets each frame as the layer's contents
 +// on the main thread. Call this on the main thread, for example in an
 +// observer of the layer's contents, to set a layer transform in the same
-+// Core Animation transaction as the frame.
++// Core Animation transaction as the frame. Only the Metal renderer knows the
++// frame on the layer; with OpenGL this is the zoom of the frame drawn last.
 +GHOSTTY_API ghostty_surface_zoom_view_s
 +ghostty_surface_zoom_shown(ghostty_surface_t);
  // Resolve what ghostty_surface_new would run in a pty for these options, and
@@ -222,7 +222,7 @@ index 6cc93c277..1f1fffd1d 100644
      try testing.expect(view(.{}, test_size).isIdentity());
      try testing.expect(view(.{ .scale = 0.5 }, test_size).isIdentity());
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index 04cc7d184..f92a94bc6 100644
+index 04cc7d184..2f82018cc 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -62,6 +62,10 @@ const log = std.log.scoped(.generic_renderer);
@@ -301,7 +301,7 @@ index 04cc7d184..f92a94bc6 100644
      };
  }
  
-@@ -2385,6 +2410,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+@@ -2385,6 +2410,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
              return self.presented_regions.get(global.io(), shown);
          }
  
@@ -309,11 +309,12 @@ index 04cc7d184..f92a94bc6 100644
 +        /// (`renderer.Zoom.view`). A frame that was drawn before a
 +        /// `Surface.setZoom` and shows after it has the zoom before it.
 +        ///
-+        /// Exact for the thread the layer's contents change on (the main
-+        /// thread on macOS). A host that reads it there, when the contents
-+        /// change, can set a transform on the layer in the same Core
-+        /// Animation transaction as the frame. Takes only the lock that
-+        /// guards the frames (see `PresentedRegions`).
++        /// The layer's contents change on the main thread on macOS. Read
++        /// there, when the contents change, this is the zoom of the new
++        /// frame, and a host can set a layer transform in the same Core
++        /// Animation transaction. A graphics API with no `shownTarget`
++        /// (OpenGL) gives the zoom of the frame presented last. Takes only
++        /// the lock that guards the frames (see `PresentedRegions`).
 +        pub fn zoomShown(self: *Self) renderer.Zoom.View {
 +            const shown: usize = if (@hasDecl(GraphicsAPI, "shownTarget"))
 +                self.api.shownTarget()
@@ -325,7 +326,7 @@ index 04cc7d184..f92a94bc6 100644
          /// True when the graphics API can let the system take the memory of
          /// a render target (`Target.setVolatile`) and can say which target
          /// the layer shows (`shownTarget`). See `IdleTargets`.
-@@ -3466,6 +3508,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+@@ -3466,6 +3509,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                  else
                      0,
                  self.drawnRegionShifts(),
@@ -333,7 +334,7 @@ index 04cc7d184..f92a94bc6 100644
              );
  
              {
-@@ -5466,7 +5509,7 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
+@@ -5466,7 +5510,7 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
  
      // Drawn is not shown: until the frame is presented, the one before it
      // is on screen.
@@ -342,7 +343,7 @@ index 04cc7d184..f92a94bc6 100644
      try testing.expectEqual(0, offset(&regions, 0));
      regions.present(io, 0);
      try testing.expectEqual(30, offset(&regions, 0));
-@@ -5474,7 +5517,7 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
+@@ -5474,7 +5518,7 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
  
      // The next frame, drawn 10px further into the ease, is presented, but
      // the layer is still showing the first: the layer decides.
@@ -351,7 +352,7 @@ index 04cc7d184..f92a94bc6 100644
      regions.present(io, 1);
      try testing.expectEqual(30, offset(&regions, 100));
      try testing.expectEqual(20, offset(&regions, 101));
-@@ -5488,13 +5531,13 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
+@@ -5488,13 +5532,13 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
      try testing.expectEqual(60, offset(&regions, 0));
  
      // A frame drawn after the scroll drew it in already.
@@ -367,7 +368,7 @@ index 04cc7d184..f92a94bc6 100644
      try testing.expectEqual(12, offset(&regions, 100));
  
      // A target the layer shows that no frame here was drawn to (one from a
-@@ -5502,12 +5545,53 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
+@@ -5502,12 +5546,53 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
      try testing.expectEqual(45, offset(&regions, 999));
  
      // Once the animation has settled there is nothing to undo.

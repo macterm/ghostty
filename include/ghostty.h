@@ -1302,10 +1302,9 @@ GHOSTTY_API void ghostty_surface_set_zoom(ghostty_surface_t,
                                           double pan_x,
                                           double pan_y);
 // The zoom that these values of ghostty_surface_set_zoom draw with on the
-// surface at its size now: the whole-pixel cells, and the move of less than
-// one pixel that puts the first cell on a whole pixel. Sets nothing. A layer
-// transform made from it puts the picture where the sharp frame draws it.
-// Call it on the main thread.
+// surface at its size now. It has the whole-pixel cells. It also has the move
+// of less than one pixel that puts the first cell on a whole pixel. This
+// function sets nothing. Call it on the main thread.
 GHOSTTY_API ghostty_surface_zoom_view_s
 ghostty_surface_zoom_view(ghostty_surface_t,
                           double scale,
@@ -1318,7 +1317,8 @@ ghostty_surface_zoom_view(ghostty_surface_t,
 // has the zoom before it. libghostty sets each frame as the layer's contents
 // on the main thread. Call this on the main thread, for example in an
 // observer of the layer's contents, to set a layer transform in the same
-// Core Animation transaction as the frame.
+// Core Animation transaction as the frame. Only the Metal renderer knows the
+// frame on the layer; with OpenGL this is the zoom of the frame drawn last.
 GHOSTTY_API ghostty_surface_zoom_view_s
 ghostty_surface_zoom_shown(ghostty_surface_t);
 // Resolve what ghostty_surface_new would run in a pty for these options, and
