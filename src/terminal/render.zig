@@ -1629,11 +1629,9 @@ pub const RenderState = struct {
             );
         }
 
-        /// How many rows above the viewport's first row the row of `pin`
-        /// is drawn, when it is one of the rows this shift reveals there
-        /// (1 is the row just above); null on any other row. The inverse of
-        /// `rowsAboveAt`: a selection that starts on a revealed row gets
-        /// its text point on that row, not clamped to the first row.
+        /// The k when the row of `pin` is drawn k rows above the
+        /// viewport's first row (1 is the row just above). Null on any
+        /// other row. This is the inverse of `rowsAboveAt`.
         ///
         /// Reads the screen's page list, so the caller must hold the lock
         /// that guards it (the renderer state mutex).
@@ -7030,8 +7028,8 @@ test "RenderState Shift rowAboveOf finds a pin on a revealed row" {
     try testing.expectEqual(null, two.rowAboveOf(screen, three_up));
     try testing.expectEqual(null, two.rowAboveOf(screen, top));
 
-    // A shift that asks for more rows than the scrollback has stops at
-    // the top of the scrollback.
+    // resolveShift counts only rows that exist. This function does not
+    // depend on that: it stops at the top of the scrollback.
     const many: RenderState.Shift = .{ .overscan = .{ .above = 5 } };
     try testing.expectEqual(3, many.rowAboveOf(screen, three_up));
     try testing.expectEqual(null, many.rowAboveOf(screen, top));

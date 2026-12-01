@@ -2149,9 +2149,13 @@ pub fn dumpTextLocked(
         // selection is within the viewport.
 
         // Our top-left point. If it doesn't exist in the viewport it must
-        // be before and we can return (0,0).
+        // be before, and the viewport text starts at (0,0).
         const shift = self.viewportShift();
+        // The revealed row above the viewport where the text point is,
+        // when the selection starts above the viewport (1 is the row just
+        // above), and its column.
         var tl_above: ?usize = null;
+        var tl_above_col: usize = 0;
         const tl_pt: terminal.Point = self.io.terminal.screens.active.pages.pointFromPin(
             .viewport,
             tl_pin,
@@ -2160,10 +2164,18 @@ pub fn dumpTextLocked(
                 assert(tl_pin.before(vp_tl_pin));
             }
 
-            // Smooth scrolling can draw the rows above the viewport (see
+            // Smooth scrolling can draw rows above the viewport (see
             // `posToPin`). A selection that starts on one of them has its
-            // text point on that row and column, not on (0,0).
-            tl_above = shift.rowAboveOf(self.io.terminal.screens.active, tl_pin);
+            // text point on that row and column. A selection that starts
+            // above them has its point on the topmost row drawn, where its
+            // drawn text starts.
+            if (shift.rowAboveOf(self.io.terminal.screens.active, tl_pin)) |above| {
+                tl_above = above;
+                tl_above_col = tl_pin.x;
+            } else if (shift.overscan.above > 0) {
+                tl_above = shift.overscan.above;
+                tl_above_col = if (sel.rectangle) tl_pin.x else 0;
+            }
             break :tl .{ .viewport = .{} };
         };
 
@@ -2191,7 +2203,7 @@ pub fn dumpTextLocked(
         const z = self.zoom();
         // The cell of the text point: the top-left cell, or the cell of a
         // revealed row above the viewport (a negative row).
-        const point_col: usize = if (tl_above != null) tl_pin.x else tl_coord.x;
+        const point_col: usize = if (tl_above != null) tl_above_col else tl_coord.x;
         const point_row: f64 = if (tl_above) |above|
             -@as(f64, @floatFromInt(above))
         else
@@ -2224,8 +2236,8 @@ pub fn dumpTextLocked(
 
             // Of the row as it is drawn (see `imePointScaled`). A
             // viewport row is less than the row count, so the cast holds.
-            // A revealed row is in no scroll region, which is in the
-            // viewport.
+            // Scroll regions cover viewport rows only, so a revealed row
+            // has no region shift.
             y += shift.pixel_offset;
             if (tl_above == null) y += self.regionShifts().offsetAt(
                 tl_coord.x,
