@@ -1642,6 +1642,14 @@ pub const CAPI = struct {
         }
     };
 
+    // ghostty_surface_zoom_view_s
+    const ZoomView = extern struct {
+        scale_x: f64,
+        scale_y: f64,
+        offset_x: f64,
+        offset_y: f64,
+    };
+
     const SurfaceSize = extern struct {
         columns: u16,
         rows: u16,
@@ -2260,14 +2268,57 @@ pub const CAPI = struct {
         pan_x: f64,
         pan_y: f64,
     ) void {
+        surface.core_surface.setZoom(zoomRequest(surface, scale, anchor_x, anchor_y, pan_x, pan_y));
+    }
+
+    /// The zoom that these values of `ghostty_surface_set_zoom` draw with
+    /// on the surface now, in points. See `CoreSurface.zoomView`.
+    export fn ghostty_surface_zoom_view(
+        surface: *Surface,
+        scale: f64,
+        anchor_x: f64,
+        anchor_y: f64,
+        pan_x: f64,
+        pan_y: f64,
+    ) ZoomView {
+        const request = zoomRequest(surface, scale, anchor_x, anchor_y, pan_x, pan_y);
+        return zoomViewInPoints(surface, surface.core_surface.zoomView(request));
+    }
+
+    /// The zoom of the frame on screen, in points. See
+    /// `CoreSurface.zoomShown`.
+    export fn ghostty_surface_zoom_shown(surface: *Surface) ZoomView {
+        return zoomViewInPoints(surface, surface.core_surface.zoomShown());
+    }
+
+    /// A zoom request in surface pixels from values in points.
+    fn zoomRequest(
+        surface: *Surface,
+        scale: f64,
+        anchor_x: f64,
+        anchor_y: f64,
+        pan_x: f64,
+        pan_y: f64,
+    ) renderer.Zoom {
         const content = surface.getContentScale() catch apprt.ContentScale{ .x = 1, .y = 1 };
-        surface.core_surface.setZoom(.{
+        return .{
             .scale = scale,
             .anchor_x = anchor_x * content.x,
             .anchor_y = anchor_y * content.y,
             .pan_x = pan_x * content.x,
             .pan_y = pan_y * content.y,
-        });
+        };
+    }
+
+    fn zoomViewInPoints(surface: *Surface, view: renderer.Zoom.View) ZoomView {
+        const content = surface.getContentScale() catch apprt.ContentScale{ .x = 1, .y = 1 };
+        const v = view.inPoints(content.x, content.y);
+        return .{
+            .scale_x = v.scale_x,
+            .scale_y = v.scale_y,
+            .offset_x = v.offset_x,
+            .offset_y = v.offset_y,
+        };
     }
 
     /// Update the focused state of a surface.

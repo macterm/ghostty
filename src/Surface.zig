@@ -5088,6 +5088,21 @@ fn zoom(self: *const Surface) rendererpkg.Zoom.View {
     return self.renderer_state.zoom.view(self.size);
 }
 
+/// The zoom that `request` (in surface pixels, as `setZoom` takes it)
+/// draws with on this surface at its size now (`renderer.Zoom.view`):
+/// whole-pixel cells and the first cell on a whole pixel. A host that
+/// scales a layer by it scales with the same steps as the frame that
+/// libghostty draws next. Main thread only, where the size changes.
+pub fn zoomView(self: *const Surface, request: rendererpkg.Zoom) rendererpkg.Zoom.View {
+    return request.view(self.size);
+}
+
+/// The zoom that the frame on screen was drawn with (see
+/// `Renderer.zoomShown`). Exact on the main thread on macOS.
+pub fn zoomShown(self: *Surface) rendererpkg.Zoom.View {
+    return self.renderer.zoomShown();
+}
+
 /// Set the zoom of the picture, in surface pixels: `scale` about the
 /// anchor (`anchor_x`, `anchor_y`), then a move by (`pan_x`, `pan_y`).
 /// A scale of 1 is no zoom. The values are kept as given and resolved at
