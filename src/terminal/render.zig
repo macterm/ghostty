@@ -1628,6 +1628,23 @@ pub const RenderState = struct {
                 self.overscan.above,
             );
         }
+
+        /// How many rows above the viewport's first row the row of `pin`
+        /// is drawn, when it is one of the rows this shift reveals there
+        /// (1 is the row just above); null on any other row. The inverse of
+        /// `rowsAboveAt`: a selection that starts on a revealed row gets
+        /// its text point on that row, not clamped to the first row.
+        ///
+        /// Reads the screen's page list, so the caller must hold the lock
+        /// that guards it (the renderer state mutex).
+        pub fn rowAboveOf(self: Shift, s: *const Screen, pin: PageList.Pin) ?usize {
+            var row = s.pages.getTopLeft(.viewport);
+            for (1..self.overscan.above + 1) |k| {
+                row = row.up(1) orelse return null;
+                if (row.node == pin.node and row.y == pin.y) return k;
+            }
+            return null;
+        }
     };
 
     /// The smooth-scroll shift of `s`, decided exactly as an update draws
@@ -6969,6 +6986,55 @@ test "RenderState Shift rowsAboveAt resolves the revealed rows" {
     try testing.expectEqual(2, two.rowsAboveAt(3.9, 10));
     try testing.expectEqual(1, two.rowsAboveAt(4, 10));
     try testing.expectEqual(0, two.rowsAboveAt(14, 10));
+}
+
+test "RenderState Shift rowAboveOf finds a pin on a revealed row" {
+    // The text point of a selection that starts on a row smooth scrolling
+    // reveals above the viewport is on that row (dumpTextLocked).
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try Terminal.init(io, alloc, .{
+        .cols = 10,
+        .rows = 3,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // Rows 1 to 6: rows 1 to 3 are scrollback, 4 to 6 the viewport.
+    s.nextSlice("1\r\n2\r\n3\r\n4\r\n5\r\n6");
+    const screen = t.screens.active;
+    const top = screen.pages.getTopLeft(.viewport);
+    const one_up = top.up(1).?;
+    const two_up = top.up(2).?;
+    const three_up = top.up(3).?;
+
+    // No shift: no row is revealed, not even the first row's own.
+    const none: RenderState.Shift = .{};
+    try testing.expectEqual(null, none.rowAboveOf(screen, one_up));
+    try testing.expectEqual(null, none.rowAboveOf(screen, top));
+
+    // Two rows revealed: each is found at its distance, at any column.
+    const two: RenderState.Shift = .{
+        .overscan = .{ .above = 2 },
+        .pixel_offset = 14,
+    };
+    try testing.expectEqual(1, two.rowAboveOf(screen, one_up));
+    var col = two_up;
+    col.x = 5;
+    try testing.expectEqual(2, two.rowAboveOf(screen, col));
+    // A row above the revealed rows, and a row of the viewport, are not.
+    try testing.expectEqual(null, two.rowAboveOf(screen, three_up));
+    try testing.expectEqual(null, two.rowAboveOf(screen, top));
+
+    // A shift that asks for more rows than the scrollback has stops at
+    // the top of the scrollback.
+    const many: RenderState.Shift = .{ .overscan = .{ .above = 5 } };
+    try testing.expectEqual(3, many.rowAboveOf(screen, three_up));
+    try testing.expectEqual(null, many.rowAboveOf(screen, top));
 }
 
 test "RenderState RegionShifts resolves a point to the row drawn there" {

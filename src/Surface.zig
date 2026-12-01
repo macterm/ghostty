@@ -2150,6 +2150,8 @@ pub fn dumpTextLocked(
 
         // Our top-left point. If it doesn't exist in the viewport it must
         // be before and we can return (0,0).
+        const shift = self.viewportShift();
+        var tl_above: ?usize = null;
         const tl_pt: terminal.Point = self.io.terminal.screens.active.pages.pointFromPin(
             .viewport,
             tl_pin,
@@ -2158,6 +2160,10 @@ pub fn dumpTextLocked(
                 assert(tl_pin.before(vp_tl_pin));
             }
 
+            // Smooth scrolling can draw the rows above the viewport (see
+            // `posToPin`). A selection that starts on one of them has its
+            // text point on that row and column, not on (0,0).
+            tl_above = shift.rowAboveOf(self.io.terminal.screens.active, tl_pin);
             break :tl .{ .viewport = .{} };
         };
 
@@ -2183,9 +2189,16 @@ pub fn dumpTextLocked(
         // Our sizes are all scaled so we need to send the unscaled values back.
         const content_scale = self.rt_surface.getContentScale() catch .{ .x = 1, .y = 1 };
         const z = self.zoom();
+        // The cell of the text point: the top-left cell, or the cell of a
+        // revealed row above the viewport (a negative row).
+        const point_col: usize = if (tl_above != null) tl_pin.x else tl_coord.x;
+        const point_row: f64 = if (tl_above) |above|
+            -@as(f64, @floatFromInt(above))
+        else
+            @floatFromInt(tl_coord.y);
         const x: f64 = x: {
             // Simple x * cell width gives the left
-            var x: f64 = @floatFromInt(tl_coord.x * self.size.cell.width);
+            var x: f64 = @floatFromInt(point_col * self.size.cell.width);
 
             // Add padding
             x += @floatFromInt(self.size.padding.left);
@@ -2200,7 +2213,7 @@ pub fn dumpTextLocked(
         };
         const y: f64 = y: {
             // Simple y * cell height gives the top
-            var y: f64 = @floatFromInt(tl_coord.y * self.size.cell.height);
+            var y: f64 = point_row * @as(f64, @floatFromInt(self.size.cell.height));
 
             // We want the text baseline
             y += @floatFromInt(self.size.cell.height);
@@ -2211,7 +2224,10 @@ pub fn dumpTextLocked(
 
             // Of the row as it is drawn (see `imePointScaled`). A
             // viewport row is less than the row count, so the cast holds.
-            y += self.viewportPixelShift() + self.regionShifts().offsetAt(
+            // A revealed row is in no scroll region, which is in the
+            // viewport.
+            y += shift.pixel_offset;
+            if (tl_above == null) y += self.regionShifts().offsetAt(
                 tl_coord.x,
                 @intCast(tl_coord.y),
             );
