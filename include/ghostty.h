@@ -576,6 +576,16 @@ typedef struct {
   uint32_t cell_height_px;
 } ghostty_surface_size_s;
 
+// A zoom of a surface's picture as libghostty draws it: a point p of the
+// unzoomed picture draws at scale * p + offset on each axis. In points, from
+// the top-left of the surface, as ghostty_surface_mouse_pos takes them.
+typedef struct {
+  double scale_x;
+  double scale_y;
+  double offset_x;
+  double offset_y;
+} ghostty_surface_zoom_view_s;
+
 // Config types
 
 // config.Path
@@ -1291,6 +1301,26 @@ GHOSTTY_API void ghostty_surface_set_zoom(ghostty_surface_t,
                                           double anchor_y,
                                           double pan_x,
                                           double pan_y);
+// The zoom that these values of ghostty_surface_set_zoom draw with on the
+// surface at its size now. It has the whole-pixel cells. It also has the move
+// of less than one pixel that puts the first cell on a whole pixel. This
+// function sets nothing. Call it on the main thread.
+GHOSTTY_API ghostty_surface_zoom_view_s
+ghostty_surface_zoom_view(ghostty_surface_t,
+                          double scale,
+                          double anchor_x,
+                          double anchor_y,
+                          double pan_x,
+                          double pan_y);
+// The zoom that the frame on the surface's layer was drawn with. A frame
+// that libghostty drew before a ghostty_surface_set_zoom and shows after it
+// has the zoom before it. libghostty sets each frame as the layer's contents
+// on the main thread. Call this on the main thread, for example in an
+// observer of the layer's contents, to set a layer transform in the same
+// Core Animation transaction as the frame. Only the Metal renderer knows the
+// frame on the layer; with OpenGL this is the zoom of the frame drawn last.
+GHOSTTY_API ghostty_surface_zoom_view_s
+ghostty_surface_zoom_shown(ghostty_surface_t);
 // Resolve what ghostty_surface_new would run in a pty for these options, and
 // start nothing: the command, the command wrapper, the login(1) wrapping of
 // macOS, the shell integration, the environment and the folder. For a manual

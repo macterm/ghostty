@@ -62,6 +62,10 @@ const log = std.log.scoped(.generic_renderer);
 /// (`framePresented`) does. An API that does neither (OpenGL, today)
 /// publishes nothing, and its hit tests don't undo region offsets.
 ///
+/// It also keeps the zoom each frame was drawn with (`renderer.Zoom.View`),
+/// for the host to place a layer transform from the frame on screen
+/// (`zoomShown`). The same rules decide which frame that is.
+///
 /// Guarded by its own mutex rather than the renderer state mutex, which
 /// drawFrame can't take: it holds `draw_mutex` and runs on the main thread
 /// too, while updateFrame takes the state mutex and then `draw_mutex`. This
@@ -560,6 +564,7 @@ fn PresentedRegions(comptime slots: usize) type {
 
         mutex: std.Io.Mutex = .init,
         presented: RegionShifts = .{},
+        presented_zoom: renderer.Zoom.View = .identity,
         frames: [slots]Frame = @splat(.{}),
 
         const Frame = struct {
@@ -567,11 +572,19 @@ fn PresentedRegions(comptime slots: usize) type {
             /// (`targetIdentity`), or 0 where the API can't say.
             target: usize = 0,
             shifts: RegionShifts = .{},
+            zoom: renderer.Zoom.View = .identity,
         };
 
         /// A frame was drawn to `target` in swap chain slot `slot` with
-        /// these offsets.
-        pub fn drew(self: *Self, io: std.Io, slot: usize, target: usize, shifts: RegionShifts) void {
+        /// these offsets and this zoom.
+        pub fn drew(
+            self: *Self,
+            io: std.Io,
+            slot: usize,
+            target: usize,
+            shifts: RegionShifts,
+            zoom: renderer.Zoom.View,
+        ) void {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             // A rebuilt swap chain can reuse a released target's name; only
@@ -579,7 +592,7 @@ fn PresentedRegions(comptime slots: usize) type {
             if (target != 0) for (&self.frames) |*frame| {
                 if (frame.target == target) frame.target = 0;
             };
-            self.frames[slot] = .{ .target = target, .shifts = shifts };
+            self.frames[slot] = .{ .target = target, .shifts = shifts, .zoom = zoom };
         }
 
         /// The terminal scrolled these regions after every frame drawn so
@@ -603,6 +616,7 @@ fn PresentedRegions(comptime slots: usize) type {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             self.presented = self.frames[slot].shifts;
+            self.presented_zoom = self.frames[slot].zoom;
         }
 
         /// The offsets of the frame on screen: the one drawn to `shown`,
@@ -621,6 +635,17 @@ fn PresentedRegions(comptime slots: usize) type {
                 if (frame.target == shown) return frame.shifts;
             };
             return self.presented;
+        }
+
+        /// The zoom of the frame on screen, found as `get` finds its
+        /// offsets.
+        pub fn getZoom(self: *Self, io: std.Io, shown: usize) renderer.Zoom.View {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (shown != 0) for (self.frames) |frame| {
+                if (frame.target == shown) return frame.zoom;
+            };
+            return self.presented_zoom;
         }
     };
 }
@@ -2385,6 +2410,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return self.presented_regions.get(global.io(), shown);
         }
 
+        /// The zoom that the frame on screen was drawn with
+        /// (`renderer.Zoom.view`). A frame that was drawn before a
+        /// `Surface.setZoom` and shows after it has the zoom before it.
+        ///
+        /// The layer's contents change on the main thread on macOS. Read
+        /// there, when the contents change, this is the zoom of the new
+        /// frame, and a host can set a layer transform in the same Core
+        /// Animation transaction. A graphics API with no `shownTarget`
+        /// (OpenGL) gives the zoom of the frame presented last. Takes only
+        /// the lock that guards the frames (see `PresentedRegions`).
+        pub fn zoomShown(self: *Self) renderer.Zoom.View {
+            const shown: usize = if (@hasDecl(GraphicsAPI, "shownTarget"))
+                self.api.shownTarget()
+            else
+                0;
+            return self.presented_regions.getZoom(global.io(), shown);
+        }
+
         /// True when the graphics API can let the system take the memory of
         /// a render target (`Target.setVolatile`) and can say which target
         /// the layer shows (`shownTarget`). See `IdleTargets`.
@@ -3466,6 +3509,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 else
                     0,
                 self.drawnRegionShifts(),
+                self.zoom_view,
             );
 
             {
@@ -5466,7 +5510,7 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
 
     // Drawn is not shown: until the frame is presented, the one before it
     // is on screen.
-    regions.drew(io, 0, 100, at(30));
+    regions.drew(io, 0, 100, at(30), .identity);
     try testing.expectEqual(0, offset(&regions, 0));
     regions.present(io, 0);
     try testing.expectEqual(30, offset(&regions, 0));
@@ -5474,7 +5518,7 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
 
     // The next frame, drawn 10px further into the ease, is presented, but
     // the layer is still showing the first: the layer decides.
-    regions.drew(io, 1, 101, at(20));
+    regions.drew(io, 1, 101, at(20), .identity);
     regions.present(io, 1);
     try testing.expectEqual(30, offset(&regions, 100));
     try testing.expectEqual(20, offset(&regions, 101));
@@ -5488,13 +5532,13 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
     try testing.expectEqual(60, offset(&regions, 0));
 
     // A frame drawn after the scroll drew it in already.
-    regions.drew(io, 2, 102, at(45));
+    regions.drew(io, 2, 102, at(45), .identity);
     regions.present(io, 2);
     try testing.expectEqual(45, offset(&regions, 102));
 
     // A rebuilt swap chain reuses a target's name: the frame drawn to it
     // last is the one that answers.
-    regions.drew(io, 1, 100, at(12));
+    regions.drew(io, 1, 100, at(12), .identity);
     try testing.expectEqual(12, offset(&regions, 100));
 
     // A target the layer shows that no frame here was drawn to (one from a
@@ -5502,10 +5546,51 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
     try testing.expectEqual(45, offset(&regions, 999));
 
     // Once the animation has settled there is nothing to undo.
-    regions.drew(io, 0, 103, .{ .screen = .alternate, .cols = 10, .rows = 8 });
+    regions.drew(io, 0, 103, .{ .screen = .alternate, .cols = 10, .rows = 8 }, .identity);
     regions.present(io, 0);
     try testing.expectEqual(0, offset(&regions, 103));
     try testing.expectEqual(0, offset(&regions, 0));
+}
+
+test "pane zoom: the zoom shown is the zoom of the frame on screen" {
+    const testing = std.testing;
+    const io = testing.io;
+    const View = renderer.Zoom.View;
+
+    var frames: PresentedRegions(3) = .{};
+    const at = struct {
+        fn at(scale: f64) View {
+            return .{ .scale = scale, .scale_x = scale, .scale_y = scale, .offset_x = -10 * scale };
+        }
+    }.at;
+
+    // Before a frame shows, the zoom is none.
+    try testing.expect(frames.getZoom(io, 0).isIdentity());
+
+    // A frame drawn at 2x is not shown until the layer shows it.
+    frames.drew(io, 0, 100, .{}, at(2));
+    try testing.expect(frames.getZoom(io, 0).isIdentity());
+    try testing.expectEqual(at(2), frames.getZoom(io, 100));
+    frames.present(io, 0);
+    try testing.expectEqual(at(2), frames.getZoom(io, 0));
+
+    // The host sets 3x. A frame drawn before that (still at 2x) shows
+    // after it: the layer's frame has 2x, not the zoom set last.
+    frames.drew(io, 1, 101, .{}, at(2));
+    frames.present(io, 1);
+    try testing.expectEqual(at(2), frames.getZoom(io, 101));
+    frames.drew(io, 2, 102, .{}, at(3));
+    try testing.expectEqual(at(2), frames.getZoom(io, 101));
+    try testing.expectEqual(at(3), frames.getZoom(io, 102));
+
+    // A rebuilt swap chain reuses a target's name: the frame drawn to it
+    // last answers.
+    frames.drew(io, 0, 101, .{}, .identity);
+    try testing.expect(frames.getZoom(io, 101).isIdentity());
+
+    // A target that no frame here was drawn to falls back to the frame
+    // presented last.
+    try testing.expectEqual(at(2), frames.getZoom(io, 999));
 }
 
 test "IdleTargets makes volatile the slots that drew nothing for a second" {

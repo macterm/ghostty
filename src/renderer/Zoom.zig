@@ -186,6 +186,15 @@ pub const View = struct {
             .y = (y - self.offset_y) / self.scale_y,
         };
     }
+
+    /// The same zoom for points that are `content_x` and `content_y`
+    /// surface pixels each (the content scale). Only the offsets change.
+    pub fn inPoints(self: View, content_x: f64, content_y: f64) View {
+        var v = self;
+        v.offset_x /= content_x;
+        v.offset_y /= content_y;
+        return v;
+    }
 };
 
 test "pane zoom: identity changes no point" {
@@ -323,6 +332,21 @@ const test_size: size.Size = .{
     .cell = .{ .width = 16, .height = 34 },
     .padding = .{ .top = 8, .bottom = 8, .left = 5, .right = 5 },
 };
+
+test "pane zoom: a view in points draws each point where the view in pixels does" {
+    const v = view(.{ .scale = 2.2, .anchor_x = 300, .anchor_y = 200, .pan_x = -45, .pan_y = 17 }, test_size);
+    const pt = v.inPoints(2, 2);
+    try testing.expectEqual(v.scale_x, pt.scale_x);
+    try testing.expectEqual(v.scale_y, pt.scale_y);
+    const points = [_][2]f64{ .{ 0, 0 }, .{ 13.5, 290 }, .{ 401, 17.25 } };
+    for (points) |p| {
+        const px = v.forward(p[0] * 2, p[1] * 2);
+        const there = pt.forward(p[0], p[1]);
+        try testing.expectApproxEqAbs(px.x, there.x * 2, 1e-9);
+        try testing.expectApproxEqAbs(px.y, there.y * 2, 1e-9);
+    }
+    try testing.expect(View.identity.inPoints(2, 2).isIdentity());
+}
 
 test "pane zoom: view of no zoom is the identity" {
     try testing.expect(view(.{}, test_size).isIdentity());
