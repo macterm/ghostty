@@ -84,7 +84,8 @@ jobs:
       # value of the unknown_apc action). "CursorGlide" covers patches 0008,
       # 0009 and 0021 (the smooth cursor's glide, trail and morph). "manual:"
       # covers patch 0022 (the manual backend: input and size go out through
-      # the callbacks). "launch:" covers patch 0023 (the resolved launch of
+      # the callbacks) and patch 0033 (a manual surface keeps its prompt lines
+      # at a resize). "launch:" covers patch 0023 (the resolved launch of
       # the exec backend). "IdleTargets" covers patch 0024 (the render
       # targets that become volatile while the surface is idle). "pane zoom"
       # covers patch 0025 (the zoom of a surface's picture) and patch 0026
