@@ -84,6 +84,7 @@ env:
     .github/downstream/0030-atlas-texture-shrink.patch
     .github/downstream/0031-zoom-view.patch
     .github/downstream/0032-text-point-revealed-row.patch
+    .github/downstream/0033-manual-prompt-redraw.patch
   # How far behind upstream HEAD the fork's base may fall before the sync is
   # presumed broken. A daily sync should keep this at 0–1 days.
   MAX_AGE_DAYS: "4"
