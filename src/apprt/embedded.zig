@@ -2345,6 +2345,18 @@ pub const CAPI = struct {
         surface.core_surface.renderer_state.yieldToDemand(global.io());
     }
 
+    /// Set whether a resize of this surface clears the prompt lines that the
+    /// shell redraws (OSC 133;A redraw). A manual surface starts with false.
+    /// Set true when this surface's size reaches the program, and false when
+    /// it does not. Takes the renderer state lock, so a manual callback must
+    /// not call it.
+    export fn ghostty_surface_set_prompt_redraw(surface: *Surface, redraw: bool) void {
+        const core = &surface.core_surface;
+        core.renderer_state.mutex.lockUncancelable(global.io());
+        defer core.renderer_state.mutex.unlock(global.io());
+        core.renderer_state.terminal.flags.resize_redraws_prompt = redraw;
+    }
+
     /// Update the occlusion state of a surface.
     export fn ghostty_surface_set_occlusion(surface: *Surface, visible: bool) void {
         surface.occlusionCallback(visible);

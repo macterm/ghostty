@@ -1334,6 +1334,10 @@ GHOSTTY_API void ghostty_surface_feed(ghostty_surface_t,
                                       const uint8_t*,
                                       uintptr_t);
 GHOSTTY_API void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t);
+// Whether a resize clears the prompt lines that the shell redraws. A manual
+// surface starts with false: set true while its size reaches the program.
+// Takes the renderer lock, so a manual callback must not call it.
+GHOSTTY_API void ghostty_surface_set_prompt_redraw(ghostty_surface_t, bool);
 GHOSTTY_API ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
 GHOSTTY_API uint64_t ghostty_surface_foreground_pid(ghostty_surface_t);
 GHOSTTY_API ghostty_string_s ghostty_surface_tty_name(ghostty_surface_t);

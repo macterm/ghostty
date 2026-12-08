@@ -73,6 +73,7 @@ env:
     .github/downstream/0030-atlas-texture-shrink.patch
     .github/downstream/0031-zoom-view.patch
     .github/downstream/0032-text-point-revealed-row.patch
+    .github/downstream/0033-manual-prompt-redraw.patch
 
 jobs:
   sync:
