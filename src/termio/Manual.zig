@@ -56,10 +56,12 @@ pub fn deinit(self: *Manual) void {
     _ = self;
 }
 
-/// There is no pty, so there is nothing to set up on the terminal.
+/// The embedder decides if this surface's size reaches the program. Until it
+/// says so (`ghostty_surface_set_prompt_redraw`), a resize keeps the prompt
+/// lines: a shell that does not get the resize does not draw them again.
 pub fn initTerminal(self: *Manual, term: *terminal.Terminal) void {
     _ = self;
-    _ = term;
+    term.flags.resize_redraws_prompt = false;
 }
 
 pub fn threadEnter(
@@ -214,4 +216,42 @@ test "manual: no callbacks is a safe no-op" {
     try m.queueWrite(std.testing.allocator, &td, "x", true);
     try m.resize(.{ .columns = 1, .rows = 1 }, .{ .width = 1, .height = 1 });
     try std.testing.expect(m.getProcessInfo(.foreground_pid) == null);
+}
+
+test "manual: a resize keeps the prompt lines until the host sets prompt redraw" {
+    const alloc = std.testing.allocator;
+    var t: terminal.Terminal = try .init(std.testing.io, alloc, .{ .cols = 30, .rows = 6 });
+    defer t.deinit(alloc);
+    var m: Manual = .init(.{});
+    m.initTerminal(&t);
+
+    // The flag is configuration, so a full reset keeps it.
+    t.fullReset();
+    try std.testing.expect(!t.flags.resize_redraws_prompt);
+
+    // A prompt that asks for the redraw (the default of OSC 133;A).
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice("out\r\n" ++
+            "\x1b]133;A;cl=line\x07" ++ "user@host ~/d $ " ++ "\x1b]133;B\x07" ++ "echo");
+    }
+
+    // The shell does not get this size, so the prompt stays.
+    try t.resize(alloc, .{ .cols = 25, .rows = 6 });
+    {
+        const str = try t.plainString(alloc);
+        defer alloc.free(str);
+        try std.testing.expectEqualStrings("out\nuser@host ~/d $ echo", str);
+    }
+
+    // The host says that the size reaches the shell: the resize clears the
+    // prompt, because the shell draws it again.
+    t.flags.resize_redraws_prompt = true;
+    try t.resize(alloc, .{ .cols = 20, .rows = 6 });
+    {
+        const str = try t.plainString(alloc);
+        defer alloc.free(str);
+        try std.testing.expectEqualStrings("out", str);
+    }
 }

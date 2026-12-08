@@ -142,6 +142,15 @@ flags: packed struct {
     /// rather than terminal state so it is preserved across a full reset.
     resize_pull_scrollback: bool = true,
 
+    /// Whether a resize clears the prompt lines that the shell redraws
+    /// (OSC 133;A redraw, `shell_redraws_prompt`). False when the program
+    /// does not get this terminal's size, for example a manual surface whose
+    /// size does not reach the pty: the shell then draws no prompt after the
+    /// resize, so the terminal keeps the lines as if the shell sent
+    /// `redraw=0`. This is configuration rather than terminal state so it is
+    /// preserved across a full reset.
+    resize_redraws_prompt: bool = true,
+
     /// True if the terminal is in a password entry mode. This is set
     /// to true based on termios state. This is set
     /// to true based on termios state.
@@ -5070,7 +5079,10 @@ pub fn resize(
         .cols = opts.cols,
         .rows = opts.rows,
         .reflow = self.modes.get(.wraparound),
-        .prompt_redraw = self.flags.shell_redraws_prompt,
+        .prompt_redraw = if (self.flags.resize_redraws_prompt)
+            self.flags.shell_redraws_prompt
+        else
+            .false,
         .pull_scrollback = self.flags.resize_pull_scrollback,
     });
 
@@ -5980,6 +5992,7 @@ pub fn fullReset(self: *Terminal) void {
         // This is configuration based on the pty rather than terminal
         // state, so a terminal reset must not change it.
         .resize_pull_scrollback = self.flags.resize_pull_scrollback,
+        .resize_redraws_prompt = self.flags.resize_redraws_prompt,
 
         .xt_checksum = self.default_xt_checksum,
     };
