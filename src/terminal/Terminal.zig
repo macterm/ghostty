@@ -142,13 +142,10 @@ flags: packed struct {
     /// rather than terminal state so it is preserved across a full reset.
     resize_pull_scrollback: bool = true,
 
-    /// Whether a resize clears the prompt lines that the shell redraws
-    /// (OSC 133;A redraw, `shell_redraws_prompt`). False when the program
-    /// does not get this terminal's size, for example a manual surface whose
-    /// size does not reach the pty: the shell then draws no prompt after the
-    /// resize, so the terminal keeps the lines as if the shell sent
-    /// `redraw=0`. This is configuration rather than terminal state so it is
-    /// preserved across a full reset.
+    /// Whether a resize clears the prompt lines that the shell redraws.
+    /// False when the program does not get this terminal's size: the shell
+    /// then draws no prompt, so a resize keeps the lines, as with `redraw=0`.
+    /// This is configuration, so a full reset keeps it.
     resize_redraws_prompt: bool = true,
 
     /// True if the terminal is in a password entry mode. This is set
