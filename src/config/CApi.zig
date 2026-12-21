@@ -121,6 +121,29 @@ fn config_trigger_(
     return trigger.cval();
 }
 
+/// Like ghostty_config_trigger, but it can also give a performable trigger,
+/// and it gives a trigger with modifiers before a dedicated key. A host uses
+/// it to show the key of an action in a menu. See Binding.Set.getMenuTrigger.
+export fn ghostty_config_menu_trigger(
+    self: *Config,
+    str: [*]const u8,
+    len: usize,
+) inputpkg.Binding.Trigger.C {
+    return config_menu_trigger_(self, str[0..len]) catch |err| err: {
+        log.err("error finding menu trigger err={}", .{err});
+        break :err .{};
+    };
+}
+
+fn config_menu_trigger_(
+    self: *Config,
+    str: []const u8,
+) !inputpkg.Binding.Trigger.C {
+    const action = try inputpkg.Binding.Action.parse(str);
+    const trigger: inputpkg.Binding.Trigger = self.keybind.set.getMenuTrigger(action) orelse .{};
+    return trigger.cval();
+}
+
 export fn ghostty_config_diagnostics_count(self: *Config) u32 {
     return @intCast(self._diagnostics.items().len);
 }
@@ -277,4 +300,52 @@ test "ghostty_config_trigger: default keybind" {
         try testing.expectEqual(.physical, trigger.tag);
         try testing.expectEqual(.unidentified, trigger.key.physical);
     }
+}
+
+test "config menu trigger: default copy and paste" {
+    const testing = std.testing;
+
+    // On other systems ctrl+insert and shift+insert are in the reverse map.
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var cfg = try Config.default(testing.allocator);
+    defer cfg.deinit();
+
+    // The default copy and paste bindings with modifiers are performable,
+    // so only the menu trigger gives them.
+    const mods: inputpkg.Mods = .{ .super = true };
+    {
+        const trigger = try config_menu_trigger_(&cfg, "copy_to_clipboard");
+        try testing.expectEqual(.unicode, trigger.tag);
+        try testing.expectEqual(@as(u32, 'c'), trigger.key.unicode);
+        try testing.expectEqual(mods.int(), trigger.mods.int());
+    }
+    {
+        const trigger = try config_menu_trigger_(&cfg, "paste_from_clipboard");
+        try testing.expectEqual(.unicode, trigger.tag);
+        try testing.expectEqual(@as(u32, 'v'), trigger.key.unicode);
+        try testing.expectEqual(mods.int(), trigger.mods.int());
+    }
+    // A trigger that the reverse map has is the same.
+    {
+        const menu = try config_menu_trigger_(&cfg, "open_config");
+        const reverse = try config_trigger_(&cfg, "open_config");
+        try testing.expectEqual(reverse.tag, menu.tag);
+        try testing.expectEqual(reverse.key.unicode, menu.key.unicode);
+    }
+}
+
+test "config menu trigger: unbind" {
+    const testing = std.testing;
+
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var cfg = try Config.default(testing.allocator);
+    defer cfg.deinit();
+    try cfg.keybind.parseCLI(cfg._arena.?.allocator(), "super+c=unbind");
+
+    // Only the dedicated copy key is left.
+    const trigger = try config_menu_trigger_(&cfg, "copy_to_clipboard");
+    try testing.expectEqual(.physical, trigger.tag);
+    try testing.expectEqual(inputpkg.Key.copy, trigger.key.physical);
 }
