@@ -121,9 +121,10 @@ fn config_trigger_(
     return trigger.cval();
 }
 
-/// Like ghostty_config_trigger, but it can also give a performable trigger,
-/// and it gives a trigger with modifiers before a dedicated key. A host uses
-/// it to show the key of an action in a menu. See Binding.Set.getMenuTrigger.
+/// Like ghostty_config_trigger, but it can also return a performable
+/// trigger, and it returns a trigger with modifiers before a dedicated key.
+/// A host uses it to show the key of an action in a menu. See
+/// Binding.Set.getMenuTrigger.
 export fn ghostty_config_menu_trigger(
     self: *Config,
     str: [*]const u8,
@@ -332,6 +333,7 @@ test "config menu trigger: default copy and paste" {
         const reverse = try config_trigger_(&cfg, "open_config");
         try testing.expectEqual(reverse.tag, menu.tag);
         try testing.expectEqual(reverse.key.unicode, menu.key.unicode);
+        try testing.expectEqual(reverse.mods.int(), menu.mods.int());
     }
 }
 

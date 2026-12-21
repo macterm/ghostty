@@ -2854,28 +2854,19 @@ pub const Set = struct {
         return self.reverse.get(a);
     }
 
-    /// Get a trigger for the given action that a menu can show, and that
-    /// can also be a performable trigger. The reverse map has no performable
-    /// triggers, so getTrigger gives no trigger for the default copy and
-    /// paste keys. A host that only shows the key in a menu, and does not
-    /// register it as a menu shortcut, can use this function.
+    /// Get a trigger for the given action that a menu can show. Unlike
+    /// getTrigger, this also returns performable triggers, which the reverse
+    /// map does not have (the default copy and paste keys are performable).
+    /// Use it only to show the key: a performable trigger must not be
+    /// registered as a menu shortcut (see `reverse`).
     ///
-    /// The order:
-    ///
-    ///   1. The trigger of the reverse map, if it has modifiers.
-    ///   2. The last single-key trigger of the action that has modifiers,
-    ///      performable or not.
-    ///   3. The trigger of the reverse map.
-    ///   4. The last single-key trigger of the action.
-    ///
-    /// A trigger with modifiers comes first because a trigger with no
+    /// It returns the last trigger of the action that has modifiers. If no
+    /// trigger has modifiers, it returns the last trigger. A trigger with no
     /// modifiers is often a dedicated key of some keyboards (copy, paste)
-    /// that a menu cannot show. Sequences and chained actions are never
-    /// given, the same as getTrigger.
+    /// that a menu cannot show. A trigger that is part of a sequence, and a
+    /// chained action, is never returned, the same as getTrigger. A
+    /// catch_all trigger can be returned: its C key is undefined.
     pub fn getMenuTrigger(self: Set, a: Action) ?Trigger {
-        const reverse = self.reverse.get(a);
-        if (reverse) |t| if (!t.mods.binding().empty()) return t;
-
         var last: ?Trigger = null;
         var last_with_mods: ?Trigger = null;
         var it = self.bindings.iterator();
@@ -2890,7 +2881,7 @@ pub const Set = struct {
             if (!t.mods.binding().empty()) last_with_mods = t;
         }
 
-        return last_with_mods orelse reverse orelse last;
+        return last_with_mods orelse last;
     }
 
     /// Get an entry for the given key event. This will attempt to find
@@ -4365,7 +4356,12 @@ test "set: menu trigger includes performable triggers" {
         try testing.expect(menu.mods.super);
     }
 
-    // A later performable trigger with modifiers wins.
+    // The last trigger with modifiers wins, performable or not.
+    try s.put(
+        alloc,
+        .{ .key = .{ .unicode = 'y' }, .mods = .{ .alt = true } },
+        .{ .copy_to_clipboard = .mixed },
+    );
     try s.putFlags(
         alloc,
         .{ .key = .{ .unicode = 'k' }, .mods = .{ .ctrl = true } },
@@ -4378,16 +4374,11 @@ test "set: menu trigger includes performable triggers" {
         try testing.expect(menu.mods.ctrl);
     }
 
-    // A trigger of the reverse map with modifiers wins over all others.
-    try s.put(
-        alloc,
-        .{ .key = .{ .unicode = 'y' }, .mods = .{ .alt = true } },
-        .{ .copy_to_clipboard = .mixed },
-    );
+    // A later trigger with no modifiers does not win.
+    try s.put(alloc, .{ .key = .{ .unicode = 'z' } }, .{ .copy_to_clipboard = .mixed });
     {
         const menu = s.getMenuTrigger(.{ .copy_to_clipboard = .mixed }).?;
-        try testing.expectEqual(@as(u21, 'y'), menu.key.unicode);
-        try testing.expect(menu.mods.alt);
+        try testing.expectEqual(@as(u21, 'k'), menu.key.unicode);
     }
 }
 
@@ -4400,7 +4391,8 @@ test "set: menu trigger without modifiers" {
 
     try testing.expect(s.getMenuTrigger(.{ .new_window = {} }) == null);
 
-    // Only a performable trigger with no modifiers.
+    // With no trigger that has modifiers, the last trigger.
+    try s.put(alloc, .{ .key = .{ .unicode = 'b' } }, .{ .new_window = {} });
     try s.putFlags(
         alloc,
         .{ .key = .{ .unicode = 'a' } },
@@ -4410,21 +4402,24 @@ test "set: menu trigger without modifiers" {
     {
         const menu = s.getMenuTrigger(.{ .new_window = {} }).?;
         try testing.expectEqual(@as(u21, 'a'), menu.key.unicode);
+        try testing.expect(menu.mods.empty());
     }
+}
 
-    // The reverse map comes before a performable trigger when neither has
-    // modifiers.
-    try s.put(alloc, .{ .key = .{ .unicode = 'b' } }, .{ .new_window = {} });
-    {
-        const menu = s.getMenuTrigger(.{ .new_window = {} }).?;
-        try testing.expectEqual(@as(u21, 'b'), menu.key.unicode);
-    }
+test "set: menu trigger skips sequences and chains" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
 
-    // A sequence is never given.
-    var s2: Set = .{};
-    defer s2.deinit(alloc);
-    try s2.parseAndPut(alloc, "ctrl+a>n=new_window");
-    try testing.expect(s2.getMenuTrigger(.{ .new_window = {} }) == null);
+    var s: Set = .{};
+    defer s.deinit(alloc);
+
+    try s.parseAndPut(alloc, "ctrl+a>n=new_window");
+    try testing.expect(s.getMenuTrigger(.{ .new_window = {} }) == null);
+
+    try s.put(alloc, .{ .key = .{ .unicode = 't' }, .mods = .{ .super = true } }, .{ .new_tab = {} });
+    try testing.expect(s.getMenuTrigger(.{ .new_tab = {} }) != null);
+    try s.appendChain(alloc, .{ .close_surface = {} });
+    try testing.expect(s.getMenuTrigger(.{ .new_tab = {} }) == null);
 }
 
 test "set: overriding a mapping updates reverse" {

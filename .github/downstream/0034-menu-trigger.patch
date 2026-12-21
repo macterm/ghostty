@@ -1,23 +1,24 @@
-From dea9129fcbd3705163846500a4aeda11f3a6d4b1 Mon Sep 17 00:00:00 2001
+From 3be3899785fc9017ea210275aa785695b7063eca Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
-Date: Mon, 21 Dec 2026 22:05:39 +0900
-Subject: [PATCH] config: give a menu trigger that can be performable
+Date: Mon, 21 Dec 2026 22:48:52 +0900
+Subject: [PATCH] config: return a menu trigger that can be performable
 
 ghostty_config_trigger reads the reverse map, and the reverse map has no
 performable triggers. The default copy and paste keys with modifiers are
-performable, so for copy_to_clipboard and paste_from_clipboard it gives
+performable, so for copy_to_clipboard and paste_from_clipboard it returns
 the dedicated copy and paste keys of some keyboards. A menu cannot show
 these keys.
 
-ghostty_config_menu_trigger gives a trigger that a menu can show. It
-reads the reverse map first. If that trigger has no modifiers, it gives
-the last single-key trigger of the action with modifiers, performable
-or not. ghostty_config_trigger does not change.
+ghostty_config_menu_trigger returns the last trigger of the action that
+has modifiers, performable or not. If no trigger has modifiers, it
+returns the last trigger. A trigger that is part of a sequence, and a
+chained action, is never returned. ghostty_config_trigger does not
+change.
 ---
- include/ghostty.h     |   3 +
- src/config/CApi.zig   |  71 ++++++++++++++++++++++++
- src/input/Binding.zig | 126 ++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 200 insertions(+)
+ include/ghostty.h     |   3 ++
+ src/config/CApi.zig   |  73 +++++++++++++++++++++++++
+ src/input/Binding.zig | 121 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 197 insertions(+)
 
 diff --git a/include/ghostty.h b/include/ghostty.h
 index 4d2f5f625..1df924d05 100644
@@ -34,16 +35,17 @@ index 4d2f5f625..1df924d05 100644
  GHOSTTY_API uint32_t ghostty_config_diagnostics_count(ghostty_config_t);
  GHOSTTY_API ghostty_diagnostic_s ghostty_config_get_diagnostic(ghostty_config_t, uint32_t);
 diff --git a/src/config/CApi.zig b/src/config/CApi.zig
-index f69f48ea4..88953654a 100644
+index f69f48ea4..e8aafebfd 100644
 --- a/src/config/CApi.zig
 +++ b/src/config/CApi.zig
-@@ -121,6 +121,29 @@ fn config_trigger_(
+@@ -121,6 +121,30 @@ fn config_trigger_(
      return trigger.cval();
  }
  
-+/// Like ghostty_config_trigger, but it can also give a performable trigger,
-+/// and it gives a trigger with modifiers before a dedicated key. A host uses
-+/// it to show the key of an action in a menu. See Binding.Set.getMenuTrigger.
++/// Like ghostty_config_trigger, but it can also return a performable
++/// trigger, and it returns a trigger with modifiers before a dedicated key.
++/// A host uses it to show the key of an action in a menu. See
++/// Binding.Set.getMenuTrigger.
 +export fn ghostty_config_menu_trigger(
 +    self: *Config,
 +    str: [*]const u8,
@@ -67,7 +69,7 @@ index f69f48ea4..88953654a 100644
  export fn ghostty_config_diagnostics_count(self: *Config) u32 {
      return @intCast(self._diagnostics.items().len);
  }
-@@ -278,3 +301,51 @@ test "ghostty_config_trigger: default keybind" {
+@@ -278,3 +302,52 @@ test "ghostty_config_trigger: default keybind" {
          try testing.expectEqual(.unidentified, trigger.key.physical);
      }
  }
@@ -102,6 +104,7 @@ index f69f48ea4..88953654a 100644
 +        const reverse = try config_trigger_(&cfg, "open_config");
 +        try testing.expectEqual(reverse.tag, menu.tag);
 +        try testing.expectEqual(reverse.key.unicode, menu.key.unicode);
++        try testing.expectEqual(reverse.mods.int(), menu.mods.int());
 +    }
 +}
 +
@@ -120,35 +123,26 @@ index f69f48ea4..88953654a 100644
 +    try testing.expectEqual(inputpkg.Key.copy, trigger.key.physical);
 +}
 diff --git a/src/input/Binding.zig b/src/input/Binding.zig
-index 68b84b0b0..53c2f3aef 100644
+index 68b84b0b0..e8efb16ba 100644
 --- a/src/input/Binding.zig
 +++ b/src/input/Binding.zig
-@@ -2854,6 +2854,45 @@ pub const Set = struct {
+@@ -2854,6 +2854,36 @@ pub const Set = struct {
          return self.reverse.get(a);
      }
  
-+    /// Get a trigger for the given action that a menu can show, and that
-+    /// can also be a performable trigger. The reverse map has no performable
-+    /// triggers, so getTrigger gives no trigger for the default copy and
-+    /// paste keys. A host that only shows the key in a menu, and does not
-+    /// register it as a menu shortcut, can use this function.
++    /// Get a trigger for the given action that a menu can show. Unlike
++    /// getTrigger, this also returns performable triggers, which the reverse
++    /// map does not have (the default copy and paste keys are performable).
++    /// Use it only to show the key: a performable trigger must not be
++    /// registered as a menu shortcut (see `reverse`).
 +    ///
-+    /// The order:
-+    ///
-+    ///   1. The trigger of the reverse map, if it has modifiers.
-+    ///   2. The last single-key trigger of the action that has modifiers,
-+    ///      performable or not.
-+    ///   3. The trigger of the reverse map.
-+    ///   4. The last single-key trigger of the action.
-+    ///
-+    /// A trigger with modifiers comes first because a trigger with no
++    /// It returns the last trigger of the action that has modifiers. If no
++    /// trigger has modifiers, it returns the last trigger. A trigger with no
 +    /// modifiers is often a dedicated key of some keyboards (copy, paste)
-+    /// that a menu cannot show. Sequences and chained actions are never
-+    /// given, the same as getTrigger.
++    /// that a menu cannot show. A trigger that is part of a sequence, and a
++    /// chained action, is never returned, the same as getTrigger. A
++    /// catch_all trigger can be returned: its C key is undefined.
 +    pub fn getMenuTrigger(self: Set, a: Action) ?Trigger {
-+        const reverse = self.reverse.get(a);
-+        if (reverse) |t| if (!t.mods.binding().empty()) return t;
-+
 +        var last: ?Trigger = null;
 +        var last_with_mods: ?Trigger = null;
 +        var it = self.bindings.iterator();
@@ -163,13 +157,13 @@ index 68b84b0b0..53c2f3aef 100644
 +            if (!t.mods.binding().empty()) last_with_mods = t;
 +        }
 +
-+        return last_with_mods orelse reverse orelse last;
++        return last_with_mods orelse last;
 +    }
 +
      /// Get an entry for the given key event. This will attempt to find
      /// a binding using multiple parts of the event in the following order:
      ///
-@@ -4301,6 +4340,93 @@ test "set: performable is not part of reverse mappings" {
+@@ -4301,6 +4331,97 @@ test "set: performable is not part of reverse mappings" {
      }
  }
  
@@ -198,7 +192,12 @@ index 68b84b0b0..53c2f3aef 100644
 +        try testing.expect(menu.mods.super);
 +    }
 +
-+    // A later performable trigger with modifiers wins.
++    // The last trigger with modifiers wins, performable or not.
++    try s.put(
++        alloc,
++        .{ .key = .{ .unicode = 'y' }, .mods = .{ .alt = true } },
++        .{ .copy_to_clipboard = .mixed },
++    );
 +    try s.putFlags(
 +        alloc,
 +        .{ .key = .{ .unicode = 'k' }, .mods = .{ .ctrl = true } },
@@ -211,16 +210,11 @@ index 68b84b0b0..53c2f3aef 100644
 +        try testing.expect(menu.mods.ctrl);
 +    }
 +
-+    // A trigger of the reverse map with modifiers wins over all others.
-+    try s.put(
-+        alloc,
-+        .{ .key = .{ .unicode = 'y' }, .mods = .{ .alt = true } },
-+        .{ .copy_to_clipboard = .mixed },
-+    );
++    // A later trigger with no modifiers does not win.
++    try s.put(alloc, .{ .key = .{ .unicode = 'z' } }, .{ .copy_to_clipboard = .mixed });
 +    {
 +        const menu = s.getMenuTrigger(.{ .copy_to_clipboard = .mixed }).?;
-+        try testing.expectEqual(@as(u21, 'y'), menu.key.unicode);
-+        try testing.expect(menu.mods.alt);
++        try testing.expectEqual(@as(u21, 'k'), menu.key.unicode);
 +    }
 +}
 +
@@ -233,7 +227,8 @@ index 68b84b0b0..53c2f3aef 100644
 +
 +    try testing.expect(s.getMenuTrigger(.{ .new_window = {} }) == null);
 +
-+    // Only a performable trigger with no modifiers.
++    // With no trigger that has modifiers, the last trigger.
++    try s.put(alloc, .{ .key = .{ .unicode = 'b' } }, .{ .new_window = {} });
 +    try s.putFlags(
 +        alloc,
 +        .{ .key = .{ .unicode = 'a' } },
@@ -243,21 +238,24 @@ index 68b84b0b0..53c2f3aef 100644
 +    {
 +        const menu = s.getMenuTrigger(.{ .new_window = {} }).?;
 +        try testing.expectEqual(@as(u21, 'a'), menu.key.unicode);
++        try testing.expect(menu.mods.empty());
 +    }
++}
 +
-+    // The reverse map comes before a performable trigger when neither has
-+    // modifiers.
-+    try s.put(alloc, .{ .key = .{ .unicode = 'b' } }, .{ .new_window = {} });
-+    {
-+        const menu = s.getMenuTrigger(.{ .new_window = {} }).?;
-+        try testing.expectEqual(@as(u21, 'b'), menu.key.unicode);
-+    }
++test "set: menu trigger skips sequences and chains" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
 +
-+    // A sequence is never given.
-+    var s2: Set = .{};
-+    defer s2.deinit(alloc);
-+    try s2.parseAndPut(alloc, "ctrl+a>n=new_window");
-+    try testing.expect(s2.getMenuTrigger(.{ .new_window = {} }) == null);
++    var s: Set = .{};
++    defer s.deinit(alloc);
++
++    try s.parseAndPut(alloc, "ctrl+a>n=new_window");
++    try testing.expect(s.getMenuTrigger(.{ .new_window = {} }) == null);
++
++    try s.put(alloc, .{ .key = .{ .unicode = 't' }, .mods = .{ .super = true } }, .{ .new_tab = {} });
++    try testing.expect(s.getMenuTrigger(.{ .new_tab = {} }) != null);
++    try s.appendChain(alloc, .{ .close_surface = {} });
++    try testing.expect(s.getMenuTrigger(.{ .new_tab = {} }) == null);
 +}
 +
  test "set: overriding a mapping updates reverse" {
