@@ -2854,6 +2854,36 @@ pub const Set = struct {
         return self.reverse.get(a);
     }
 
+    /// Get a trigger for the given action that a menu can show. Unlike
+    /// getTrigger, this also returns performable triggers, which the reverse
+    /// map does not have (the default copy and paste keys are performable).
+    /// Use it only to show the key: a performable trigger must not be
+    /// registered as a menu shortcut (see `reverse`).
+    ///
+    /// It returns the last trigger of the action that has modifiers. If no
+    /// trigger has modifiers, it returns the last trigger. A trigger with no
+    /// modifiers is often a dedicated key of some keyboards (copy, paste)
+    /// that a menu cannot show. A trigger that is part of a sequence, and a
+    /// chained action, is never returned, the same as getTrigger. A
+    /// catch_all trigger can be returned: its C key is undefined.
+    pub fn getMenuTrigger(self: Set, a: Action) ?Trigger {
+        var last: ?Trigger = null;
+        var last_with_mods: ?Trigger = null;
+        var it = self.bindings.iterator();
+        while (it.next()) |entry| {
+            const leaf = switch (entry.value_ptr.*) {
+                .leaf => |leaf| leaf,
+                .leader, .leaf_chained => continue,
+            };
+            if (!leaf.action.equal(a)) continue;
+            const t = entry.key_ptr.*;
+            last = t;
+            if (!t.mods.binding().empty()) last_with_mods = t;
+        }
+
+        return last_with_mods orelse last;
+    }
+
     /// Get an entry for the given key event. This will attempt to find
     /// a binding using multiple parts of the event in the following order:
     ///
@@ -4299,6 +4329,97 @@ test "set: performable is not part of reverse mappings" {
         const trigger = s.getTrigger(.{ .new_window = {} }).?;
         try testing.expect(trigger.key.unicode == 'a');
     }
+}
+
+test "set: menu trigger includes performable triggers" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s: Set = .{};
+    defer s.deinit(alloc);
+
+    // A dedicated key with no modifiers, then a performable trigger with
+    // modifiers, as in the default copy binding.
+    try s.put(alloc, .{ .key = .{ .physical = .copy } }, .{ .copy_to_clipboard = .mixed });
+    try s.putFlags(
+        alloc,
+        .{ .key = .{ .unicode = 'c' }, .mods = .{ .super = true } },
+        .{ .copy_to_clipboard = .mixed },
+        .{ .performable = true },
+    );
+    {
+        const reverse = s.getTrigger(.{ .copy_to_clipboard = .mixed }).?;
+        try testing.expectEqual(key.Key.copy, reverse.key.physical);
+
+        const menu = s.getMenuTrigger(.{ .copy_to_clipboard = .mixed }).?;
+        try testing.expectEqual(@as(u21, 'c'), menu.key.unicode);
+        try testing.expect(menu.mods.super);
+    }
+
+    // The last trigger with modifiers wins, performable or not.
+    try s.put(
+        alloc,
+        .{ .key = .{ .unicode = 'y' }, .mods = .{ .alt = true } },
+        .{ .copy_to_clipboard = .mixed },
+    );
+    try s.putFlags(
+        alloc,
+        .{ .key = .{ .unicode = 'k' }, .mods = .{ .ctrl = true } },
+        .{ .copy_to_clipboard = .mixed },
+        .{ .performable = true },
+    );
+    {
+        const menu = s.getMenuTrigger(.{ .copy_to_clipboard = .mixed }).?;
+        try testing.expectEqual(@as(u21, 'k'), menu.key.unicode);
+        try testing.expect(menu.mods.ctrl);
+    }
+
+    // A later trigger with no modifiers does not win.
+    try s.put(alloc, .{ .key = .{ .unicode = 'z' } }, .{ .copy_to_clipboard = .mixed });
+    {
+        const menu = s.getMenuTrigger(.{ .copy_to_clipboard = .mixed }).?;
+        try testing.expectEqual(@as(u21, 'k'), menu.key.unicode);
+    }
+}
+
+test "set: menu trigger without modifiers" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s: Set = .{};
+    defer s.deinit(alloc);
+
+    try testing.expect(s.getMenuTrigger(.{ .new_window = {} }) == null);
+
+    // With no trigger that has modifiers, the last trigger.
+    try s.put(alloc, .{ .key = .{ .unicode = 'b' } }, .{ .new_window = {} });
+    try s.putFlags(
+        alloc,
+        .{ .key = .{ .unicode = 'a' } },
+        .{ .new_window = {} },
+        .{ .performable = true },
+    );
+    {
+        const menu = s.getMenuTrigger(.{ .new_window = {} }).?;
+        try testing.expectEqual(@as(u21, 'a'), menu.key.unicode);
+        try testing.expect(menu.mods.empty());
+    }
+}
+
+test "set: menu trigger skips sequences and chains" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s: Set = .{};
+    defer s.deinit(alloc);
+
+    try s.parseAndPut(alloc, "ctrl+a>n=new_window");
+    try testing.expect(s.getMenuTrigger(.{ .new_window = {} }) == null);
+
+    try s.put(alloc, .{ .key = .{ .unicode = 't' }, .mods = .{ .super = true } }, .{ .new_tab = {} });
+    try testing.expect(s.getMenuTrigger(.{ .new_tab = {} }) != null);
+    try s.appendChain(alloc, .{ .close_surface = {} });
+    try testing.expect(s.getMenuTrigger(.{ .new_tab = {} }) == null);
 }
 
 test "set: overriding a mapping updates reverse" {
