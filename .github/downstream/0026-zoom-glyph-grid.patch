@@ -1,4 +1,4 @@
-From 6f63a5b7de5d073474728d857e53d6eaf33dc242 Mon Sep 17 00:00:00 2001
+From 2adea68c08a63fc53ac23b6f00393b00105b17df Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
 Date: Mon, 23 Nov 2026 13:26:37 -0500
 Subject: [PATCH] renderer: draw a zoomed picture with sharp glyphs from a
@@ -76,10 +76,10 @@ index 3551fe2d3..10476141d 100644
                                            double scale,
                                            double anchor_x,
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 73c351256..3474ffda7 100644
+index ff060840b..27d257ee3 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -2353,7 +2353,7 @@ pub fn imePointScaled(self: *Surface, scale: apprt.ContentScale) apprt.IMEPos {
+@@ -2380,7 +2380,7 @@ pub fn imePointScaled(self: *Surface, scale: apprt.ContentScale) apprt.IMEPos {
      // rendering only renders in a single line.
      const height: f64 = height: {
          var height: f64 = @floatFromInt(self.size.cell.height);
@@ -88,7 +88,7 @@ index 73c351256..3474ffda7 100644
          height /= scale.y;
          break :height height;
      };
-@@ -2373,7 +2373,7 @@ pub fn imePointScaled(self: *Surface, scale: apprt.ContentScale) apprt.IMEPos {
+@@ -2400,7 +2400,7 @@ pub fn imePointScaled(self: *Surface, scale: apprt.ContentScale) apprt.IMEPos {
          // that is so I'm going to just leave this comment here so its known
          // that I left this out on purpose pending more investigation.
  
@@ -97,7 +97,7 @@ index 73c351256..3474ffda7 100644
      };
  
      return .{
-@@ -5065,30 +5065,34 @@ fn basePosToViewport(self: *Surface, xpos: f64, ypos: f64) terminal.point.Coordi
+@@ -5126,30 +5126,34 @@ fn basePosToViewport(self: *Surface, xpos: f64, ypos: f64) terminal.point.Coordi
      return .{ .x = grid.x, .y = grid.y };
  }
  
@@ -479,7 +479,7 @@ index 700a16fe7..3803feed0 100644
  
  pub const renderGlyph_tw = tripwire.module(enum {
 diff --git a/src/font/SharedGridSet.zig b/src/font/SharedGridSet.zig
-index 93451a01e..d1a93711f 100644
+index 6383805d8..1f78ab583 100644
 --- a/src/font/SharedGridSet.zig
 +++ b/src/font/SharedGridSet.zig
 @@ -851,3 +851,88 @@ test SharedGridSet {
@@ -1260,7 +1260,7 @@ index 2af7605dd..44ef96eb6 100644
      pub const max_ghost_rows = 64;
  
 diff --git a/src/renderer/shaders/shaders.metal b/src/renderer/shaders/shaders.metal
-index e443de763..212bf749c 100644
+index b47fb12bc..2f259b5e8 100644
 --- a/src/renderer/shaders/shaders.metal
 +++ b/src/renderer/shaders/shaders.metal
 @@ -60,12 +60,44 @@ struct Uniforms {
@@ -1447,18 +1447,18 @@ index e443de763..212bf749c 100644
  
        // Linear blending weight correction corrects the alpha value to
        // produce blending results which match gamma-incorrect blending.
-@@ -1012,7 +1064,9 @@ fragment float4 cell_text_fragment(
+@@ -1010,7 +1062,9 @@ fragment float4 cell_text_fragment(
+     }
+ 
      case ATLAS_COLOR: {
-       // For now, we assume that color glyphs
-       // are already premultiplied linear colors.
 -      float4 color = textureColor.sample(textureSampler, in.tex_coord);
 +      float4 color = scaled
 +          ? textureColor.sample(linearSampler, in.tex_coord)
 +          : textureColor.sample(nearestSampler, in.tex_coord);
  
-       // If we're doing linear blending, we can return this right away.
-       if (uniforms.use_linear_blending) {
-@@ -1097,6 +1151,9 @@ vertex ImageVertexOut image_vertex(
+       // `src/font/face/coretext.zig` has a `renderGlyph()` that requests
+       // Display-P3 (sRGB encoded) with premultiplied alpha. To linearly blend,
+@@ -1093,6 +1147,9 @@ vertex ImageVertexOut image_vertex(
    // so they move by the sub-row offset alone.
    image_pos.y += uniforms.scroll_offset.x;
  

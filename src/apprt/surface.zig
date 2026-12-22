@@ -67,7 +67,7 @@ pub const Message = union(enum) {
     report_title: ReportTitleStyle,
 
     /// Resize the window to the given grid size, as requested by the
-    /// running program (CSI 8 t).
+    /// running program (CSI 8 t or DECCOLM).
     resize_window: terminal.StreamAction.ResizeWindow,
 
     /// Set the mouse shape.
@@ -174,6 +174,19 @@ pub const Message = union(enum) {
     /// Renderer pushed a new frame, redraw this surface.
     redraw,
 
+    /// Free resources owned by a message that will not be handled.
+    /// The message is invalid after this call.
+    pub fn deinit(self: *const Message) void {
+        switch (self.*) {
+            .kitty_clipboard_read => |v| v.destroy(),
+            .kitty_clipboard_write => |v| v.destroy(),
+            .clipboard_write => |v| v.req.deinit(),
+            .pwd_change => |v| v.deinit(),
+            .unknown_apc => |v| v.data.deinit(),
+            else => {},
+        }
+    }
+
     pub const UnknownApcReq = struct {
         data: WriteReq,
         truncated: bool,
@@ -215,10 +228,10 @@ pub const Mailbox = struct {
     ) App.Mailbox.Queue.Size {
         // Surface message sending is actually implemented on the app
         // thread, so we have to rewrap the message with our surface
-        // pointer and send it to the app thread.
+        // ID and send it to the app thread.
         return self.app.push(.{
             .surface_message = .{
-                .surface = self.surface,
+                .surface_id = self.surface.id,
                 .message = msg,
             },
         }, timeout);
@@ -340,4 +353,24 @@ test "copyUtf8Z preserves UTF-8 that fits" {
     Message.DesktopNotification.copyUtf8Z(dst.len, &dst, "abcЯ");
 
     try std.testing.expectEqualStrings("abcЯ", std.mem.sliceTo(&dst, 0));
+}
+
+test "Message deinit frees allocated write requests" {
+    const testing = std.testing;
+    const WriteReq = Message.WriteReq;
+
+    // Too long for the small variant, so these are allocated, and
+    // testing.allocator reports them if they leak.
+    const data: [WriteReq.Small.Max + 1]u8 = @splat('/');
+
+    const pwd: Message = .{
+        .pwd_change = try .init(testing.allocator, @as([]const u8, &data)),
+    };
+    pwd.deinit();
+
+    const clipboard: Message = .{ .clipboard_write = .{
+        .clipboard_type = .standard,
+        .req = try .init(testing.allocator, @as([]const u8, &data)),
+    } };
+    clipboard.deinit();
 }

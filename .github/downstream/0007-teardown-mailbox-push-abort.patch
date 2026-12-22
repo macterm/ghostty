@@ -1,4 +1,4 @@
-From c4e6e7f9728a1e537a14e53e0a06a961ba975d14 Mon Sep 17 00:00:00 2001
+From fdaae266f16549707da2001315497c590d51f2b7 Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
 Date: Wed, 30 Sep 2026 10:18:24 -0400
 Subject: [PATCH] termio: give up a blocked mailbox push once the surface is
@@ -38,19 +38,19 @@ with cmd+W mid-burst hangs the unpatched app indefinitely in that exact
 stack, and completes with this patch.
 ---
  src/Surface.zig                   |  5 +++
- src/datastruct/blocking_queue.zig | 63 +++++++++++++++++++++++++++++++
+ src/datastruct/blocking_queue.zig | 67 +++++++++++++++++++++++++++++++
  src/renderer/State.zig            | 12 ++++++
- src/termio/Exec.zig               | 13 +++++--
+ src/termio/Exec.zig               | 13 ++++--
  src/termio/Termio.zig             | 10 +++--
  src/termio/mailbox.zig            |  8 +++-
- src/termio/stream_handler.zig     | 13 ++++++-
- 7 files changed, 114 insertions(+), 10 deletions(-)
+ src/termio/stream_handler.zig     | 14 ++++++-
+ 7 files changed, 119 insertions(+), 10 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 6227a6fed..049f6c6c3 100644
+index fca29432f..d704928ef 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -802,6 +802,11 @@ pub fn init(
+@@ -830,6 +830,11 @@ pub fn init(
  }
  
  pub fn deinit(self: *Surface) void {
@@ -63,10 +63,10 @@ index 6227a6fed..049f6c6c3 100644
      if (self.search) |*s| s.deinit();
  
 diff --git a/src/datastruct/blocking_queue.zig b/src/datastruct/blocking_queue.zig
-index 89ce57d8c..81bc996c1 100644
+index 883b33cf9..4c5891fef 100644
 --- a/src/datastruct/blocking_queue.zig
 +++ b/src/datastruct/blocking_queue.zig
-@@ -51,8 +51,21 @@ pub fn BlockingQueue(
+@@ -55,8 +55,21 @@ pub fn BlockingQueue(
  
              /// Nanoseconds
              ns: u64,
@@ -88,33 +88,37 @@ index 89ce57d8c..81bc996c1 100644
          /// Our data. The values are undefined until they are written.
          data: [bounds]T = undefined,
  
-@@ -130,6 +143,23 @@ pub fn BlockingQueue(
-                             },
-                         ) catch return 0;
+@@ -142,6 +155,27 @@ pub fn BlockingQueue(
+                             error.Canceled => return 0,
+                         };
                      },
 +
-+                    .abort => |flag| while (self.full()) {
-+                        if (flag.load(.acquire)) return 0;
++                    .abort => |flag| {
 +                        self.not_full_waiters += 1;
 +                        defer self.not_full_waiters -= 1;
-+                        compat_thread.waitTimeout(
-+                            &self.cond_not_full,
-+                            io,
-+                            &self.mutex,
-+                            .{
-+                                .duration = .{
-+                                    .raw = .fromNanoseconds(abort_poll_ns),
-+                                    .clock = .awake,
++                        while (self.full()) {
++                            if (flag.load(.acquire)) return 0;
++                            self.cond_not_full.waitTimeout(
++                                io,
++                                &self.mutex,
++                                .{
++                                    .duration = .{
++                                        .raw = .fromNanoseconds(abort_poll_ns),
++                                        .clock = .awake,
++                                    },
 +                                },
-+                            },
-+                        ) catch {};
++                            ) catch |err| switch (err) {
++                                error.Timeout => {},
++                                error.Canceled => return 0,
++                            };
++                        }
 +                    },
                  }
  
-                 // If we're still full, then we failed to write. This can
-@@ -259,3 +289,36 @@ test "timed push" {
-     // Timed push should fail
-     try testing.expectEqual(@as(Q.Size, 0), q.push(io, 2, .{ .ns = 1000 }));
+                 // A timed wait can wake or time out with the queue still
+@@ -354,3 +388,36 @@ test "drain wakes every producer waiting on a full queue" {
+     while (S.len(q) < 2) std.Thread.yield() catch {};
+     for (threads) |t| t.join();
  }
 +
 +test "abort push" {
@@ -150,7 +154,7 @@ index 89ce57d8c..81bc996c1 100644
 +    try testing.expectEqual(@as(Q.Size, 1), q.push(io, 2, .{ .abort = &flag }));
 +}
 diff --git a/src/renderer/State.zig b/src/renderer/State.zig
-index 1e38d64a9..87f5e0ad1 100644
+index 118422147..586e2405e 100644
 --- a/src/renderer/State.zig
 +++ b/src/renderer/State.zig
 @@ -33,6 +33,18 @@ preedit: ?Preedit = null,
@@ -173,7 +177,7 @@ index 1e38d64a9..87f5e0ad1 100644
  /// `lockDemand`. This is not protected by the mutex; it is read by
  /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to
 diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
-index 107cb9794..2dd47c86a 100644
+index 2facd6fdc..8a26db72a 100644
 --- a/src/termio/Exec.zig
 +++ b/src/termio/Exec.zig
 @@ -284,13 +284,15 @@ fn processExitCommon(td: *termio.Termio.ThreadData, exit_code: u32) void {
@@ -211,10 +215,10 @@ index 107cb9794..2dd47c86a 100644
  
      // Repeat the timer
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 8abe243e8..46c945dfa 100644
+index 867f9102a..a7f6a0fdf 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
-@@ -428,7 +428,7 @@ pub fn queueMessage(
+@@ -447,7 +447,7 @@ pub fn queueMessage(
      self.mailbox.send(msg, switch (mutex) {
          .locked => self.renderer_state.mutex,
          .unlocked => null,
@@ -223,7 +227,7 @@ index 8abe243e8..46c945dfa 100644
      self.mailbox.notify();
  }
  
-@@ -534,8 +534,12 @@ pub fn resize(
+@@ -563,8 +563,12 @@ pub fn resize(
          }
      }
  
@@ -239,7 +243,7 @@ index 8abe243e8..46c945dfa 100644
  }
  
 diff --git a/src/termio/mailbox.zig b/src/termio/mailbox.zig
-index a053aaabe..d589996b1 100644
+index 93a69f5dd..d589996b1 100644
 --- a/src/termio/mailbox.zig
 +++ b/src/termio/mailbox.zig
 @@ -60,10 +60,16 @@ pub const Mailbox = union(enum) {
@@ -263,16 +267,16 @@ index a053aaabe..d589996b1 100644
                  // here.
                  if (mutex) |m| m.unlock(global.io());
                  defer if (mutex) |m| m.lockUncancelable(global.io());
--                if (mb.queue.push(global.io(), msg, .{ .forever = {} }) == 0) msg.deinit();
+-                _ = mb.queue.push(global.io(), msg, .{ .forever = {} });
 +                if (mb.queue.push(global.io(), msg, .{ .abort = abort }) == 0) msg.deinit();
              },
          }
      }
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 22dec0c8b..8ea8f40cb 100644
+index 0990690bd..cc5a007df 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -136,12 +136,21 @@ pub const StreamHandler = struct {
+@@ -143,12 +143,22 @@ pub const StreamHandler = struct {
          if (self.surface_mailbox.push(msg, .{ .instant = {} }) == 0) {
              self.renderer_state.mutex.unlock(global.io());
              defer self.renderer_state.mutex.lockUncancelable(global.io());
@@ -280,9 +284,10 @@ index 22dec0c8b..8ea8f40cb 100644
 +            // Not forever: the app thread drains this queue only between
 +            // ticks, and once it is in Surface.deinit waiting for this
 +            // thread's exit it never ticks again (renderer.State.closing).
-+            _ = self.surface_mailbox.push(msg, .{
++            // A message dropped this way frees what it owns.
++            if (self.surface_mailbox.push(msg, .{
 +                .abort = &self.renderer_state.closing,
-+            });
++            }) == 0) msg.deinit();
          }
      }
  
@@ -297,5 +302,5 @@ index 22dec0c8b..8ea8f40cb 100644
      }
  
 -- 
-2.53.0
+2.54.0 (Apple Git-157)
 

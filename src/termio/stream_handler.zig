@@ -29,7 +29,6 @@ pub const unknown_apc_max_bytes: usize = 4096;
 /// unless all of the member fields are copied.
 pub const StreamHandler = struct {
     alloc: Allocator,
-    size: *renderer.Size,
     terminal: *terminal.Terminal,
 
     /// Mailbox for data to the termio thread.
@@ -154,9 +153,10 @@ pub const StreamHandler = struct {
             // Not forever: the app thread drains this queue only between
             // ticks, and once it is in Surface.deinit waiting for this
             // thread's exit it never ticks again (renderer.State.closing).
-            _ = self.surface_mailbox.push(msg, .{
+            // A message dropped this way frees what it owns.
+            if (self.surface_mailbox.push(msg, .{
                 .abort = &self.renderer_state.closing,
-            });
+            }) == 0) msg.deinit();
         }
     }
 
@@ -344,8 +344,9 @@ pub const StreamHandler = struct {
             .resize_window => self.surfaceMessageWriter(.{ .resize_window = value }),
             .xtversion => try self.reportXtversion(),
             .device_attributes => try self.deviceAttributes(value),
-            .device_status => try self.deviceStatusReport(value.request),
+            .device_status => try self.deviceStatusReport(value),
             .kitty_keyboard_query => try self.queryKittyKeyboard(),
+            .modify_key_query => try self.queryModifyOtherKeys(),
             .kitty_keyboard_push => {
                 log.debug("pushing kitty keyboard mode: {}", .{value.flags});
                 self.terminal.screens.active.kitty_keyboard.push(value.flags);
@@ -744,24 +745,9 @@ pub const StreamHandler = struct {
                 }
             },
 
-            // Force resize back to the window size
-            .enable_mode_3 => {
-                const grid_size = self.size.grid();
-                self.terminal.resize(
-                    self.alloc,
-                    .{
-                        .cols = grid_size.columns,
-                        .rows = grid_size.rows,
-                    },
-                ) catch |err| {
-                    log.err("error updating terminal size: {}", .{err});
-                };
-            },
-
-            .@"132_column" => try self.terminal.deccolm(
-                self.alloc,
+            .@"132_column" => if (self.terminal.deccolm(
                 if (enabled) .@"132_cols" else .@"80_cols",
-            ),
+            )) |req| self.surfaceMessageWriter(.{ .resize_window = req }),
 
             // We need to start a timer to prevent the emulator being hung
             // forever.
@@ -881,10 +867,38 @@ pub const StreamHandler = struct {
 
     pub fn deviceStatusReport(
         self: *StreamHandler,
-        req: terminal.device_status.Request,
+        value: terminal.StreamAction.DeviceStatus,
     ) !void {
-        switch (req) {
+        switch (value.request) {
             .operating_status => self.messageWriter(.{ .write_stable = "\x1B[0n" }),
+
+            .printer_status,
+            .udk_status,
+            .locator_status,
+            .locator_type,
+            .macro_space,
+            .data_integrity,
+            .multiple_sessions,
+            => self.messageWriter(.{
+                .write_stable = terminal.device_status.fixedReport(value.request).?,
+            }),
+
+            .keyboard_status => {
+                var msg: termio.Message = .{ .write_small = .{} };
+                var writer: std.Io.Writer = .fixed(&msg.write_small.data);
+                // The level we report in deviceAttributes.
+                try terminal.device_status.encodeKeyboardReport(&writer, .vt220);
+                msg.write_small.len = @intCast(writer.end);
+                self.messageWriter(msg);
+            },
+
+            .memory_checksum => {
+                var msg: termio.Message = .{ .write_small = .{} };
+                var writer: std.Io.Writer = .fixed(&msg.write_small.data);
+                try terminal.device_status.encodeMemoryChecksumReport(&writer, value.id);
+                msg.write_small.len = @intCast(writer.end);
+                self.messageWriter(msg);
+            },
 
             .cursor_position => {
                 const pos = self.cursorReportPos();
@@ -954,8 +968,13 @@ pub const StreamHandler = struct {
     pub fn fullReset(
         self: *StreamHandler,
     ) !void {
+        const was_132 = self.terminal.modes.get(.enable_mode_3) and
+            self.terminal.modes.get(.@"132_column");
         self.terminal.fullReset();
         try self.setMouseShape(.text);
+
+        // xterm goes back to 80 columns if DECCOLM had set 132.
+        if (was_132) self.surfaceMessageWriter(.{ .resize_window = .{ .rows = 0, .columns = 80 } });
 
         // Full reset clears Kitty clipboard session grants.
         self.kitty_clipboard_grants.deinit(self.alloc);
@@ -985,6 +1004,20 @@ pub const StreamHandler = struct {
             self.terminal.screens.active.kitty_keyboard.current().int(),
         });
 
+        self.messageWriter(.{
+            .write_small = .{
+                .data = data,
+                .len = @intCast(resp.len),
+            },
+        });
+    }
+
+    pub fn queryModifyOtherKeys(self: *StreamHandler) !void {
+        // XTQMODKEYS reply: `CSI > 4 ; Pv m`.
+        var buf: [16]u8 = undefined;
+        const report = try self.terminal.modifyOtherKeysReport(&buf);
+        var data: termio.Message.WriteReq.Small.Array = undefined;
+        const resp = try std.fmt.bufPrint(&data, "\x1b[{s}", .{report});
         self.messageWriter(.{
             .write_small = .{
                 .data = data,
