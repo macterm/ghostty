@@ -476,6 +476,22 @@ const DerivedConfig = struct {
             .right = padding_right,
         };
     }
+
+    /// `size` with the padding that this config gives it.
+    fn paddedSize(
+        self: *const DerivedConfig,
+        size: rendererpkg.Size,
+        x_dpi: f32,
+        y_dpi: f32,
+    ) rendererpkg.Size {
+        var result = size;
+        const explicit = self.scaledPadding(x_dpi, y_dpi);
+        switch (self.window_padding_balance) {
+            .false => result.padding = explicit,
+            else => |mode| result.balancePadding(explicit, mode),
+        }
+        return result;
+    }
 };
 
 /// Create a new surface. This must be called from the main thread. The
@@ -2682,12 +2698,18 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 /// Change the cell size for the terminal grid. This can happen as
 /// a result of changing the font size at runtime.
 fn setCellSize(self: *Surface, size: rendererpkg.CellSize) !void {
-    // Update our cell size within our size struct
+    // Update our cell size within our size struct. The padding comes from the
+    // config, so a config update gives an open surface its new padding here.
+    const previous = self.size;
     self.size.cell = size;
-    self.balancePaddingIfNeeded();
+    self.updatePadding();
 
-    // Notify the terminal
-    self.queueIo(.{ .resize = self.size }, .unlocked);
+    // Notify the terminal, which notifies the renderer. Each config update
+    // comes here, so do it only for a new size: a resize ends synchronized
+    // output, and sends a report to a program that asked for size reports.
+    if (!std.meta.eql(previous, self.size)) {
+        self.queueIo(.{ .resize = self.size }, .unlocked);
+    }
 
     // Update our terminal default size if necessary.
     self.recomputeInitialSize() catch |err| {
@@ -2792,7 +2814,7 @@ pub fn sizeCallback(self: *Surface, size: apprt.SurfaceSize) !void {
 fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
     // Save our screen size
     self.size.screen = size;
-    self.balancePaddingIfNeeded();
+    self.updatePadding();
 
     // Recalculate our grid size. Because Ghostty supports fluid resizing,
     // its possible the grid doesn't change at all even if the screen size changes.
@@ -2822,13 +2844,12 @@ fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
     };
 }
 
-/// Recalculate the balanced padding if needed.
-fn balancePaddingIfNeeded(self: *Surface) void {
-    if (self.config.window_padding_balance == .false) return;
+/// Recalculate the padding from the config, the content scale and the size.
+fn updatePadding(self: *Surface) void {
     const content_scale = try self.rt_surface.getContentScale();
     const x_dpi = content_scale.x * font.face.default_dpi;
     const y_dpi = content_scale.y * font.face.default_dpi;
-    self.size.balancePadding(self.config.scaledPadding(x_dpi, y_dpi), self.config.window_padding_balance);
+    self.size = self.config.paddedSize(self.size, x_dpi, y_dpi);
 }
 
 /// Called to set the preedit state for character input. Preedit is used
@@ -4055,14 +4076,9 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
 
     try self.setFontSize(size);
 
-    // Update our padding which is dependent on DPI. We only do this for
-    // unbalanced padding since balanced padding is not dependent on DPI.
-    if (self.config.window_padding_balance == .false) {
-        self.size.padding = self.config.scaledPadding(x_dpi, y_dpi);
-    }
-
-    // Force a resize event because the change in padding will affect
-    // pixel-level changes to the renderer and viewport.
+    // Force a resize event because the change in padding, which depends on
+    // the DPI (`updatePadding`), will affect pixel-level changes to the
+    // renderer and viewport.
     try self.resize(self.size.screen);
 }
 
@@ -7367,6 +7383,89 @@ test "queueIo frees allocated writes in readonly mode" {
         .alloc = testing.allocator,
         .data = data,
     } }, .unlocked);
+}
+
+test "window padding: a config update changes the size of an open surface" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    config.@"window-padding-x" = .{ .top_left = 2, .bottom_right = 4 };
+    config.@"window-padding-y" = .{ .top_left = 0, .bottom_right = 0 };
+
+    // 100x50 cells and the horizontal padding, at 2x.
+    var size: rendererpkg.Size = .{
+        .screen = .{ .width = 1012, .height = 1000 },
+        .cell = .{ .width = 10, .height = 20 },
+        .padding = .{},
+    };
+    {
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        size = derived.paddedSize(size, 144, 144);
+    }
+    try testing.expectEqual(
+        rendererpkg.Padding{ .left = 4, .right = 8 },
+        size.padding,
+    );
+    try testing.expectEqual(
+        rendererpkg.GridSize{ .columns = 100, .rows = 50 },
+        size.grid(),
+    );
+
+    // The same padding gives the same size. `setCellSize` compares the two.
+    {
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        try testing.expectEqual(size, derived.paddedSize(size, 144, 144));
+    }
+
+    // A new padding takes its cells from the open surface.
+    config.@"window-padding-x" = .{ .top_left = 10, .bottom_right = 10 };
+    config.@"window-padding-y" = .{ .top_left = 5, .bottom_right = 5 };
+    {
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        size = derived.paddedSize(size, 144, 144);
+    }
+    try testing.expectEqual(
+        rendererpkg.Padding{ .top = 10, .bottom = 10, .left = 20, .right = 20 },
+        size.padding,
+    );
+    try testing.expectEqual(
+        rendererpkg.GridSize{ .columns = 97, .rows = 49 },
+        size.grid(),
+    );
+
+    // Balance shares what the grid leaves, and a second update keeps it. The
+    // 38px left of the height go to both sides, or below with a capped top.
+    size.screen.height = 1018;
+    config.@"window-padding-y" = .{ .top_left = 10, .bottom_right = 0 };
+    config.@"window-padding-x" = .{ .top_left = 0, .bottom_right = 0 };
+    for ([_]configpkg.Config.WindowPaddingBalance{ .equal, .true }, [_]rendererpkg.Padding{
+        .{ .top = 19, .bottom = 19, .left = 1, .right = 1 },
+        .{ .top = 5, .bottom = 33, .left = 1, .right = 1 },
+    }) |balance, padding| {
+        config.@"window-padding-balance" = balance;
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        size = derived.paddedSize(size, 144, 144);
+        try testing.expectEqual(padding, size.padding);
+        try testing.expectEqual(size, derived.paddedSize(size, 144, 144));
+    }
+
+    // With balance off again, the explicit padding comes back.
+    config.@"window-padding-balance" = .false;
+    {
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        size = derived.paddedSize(size, 144, 144);
+    }
+    try testing.expectEqual(
+        rendererpkg.Padding{ .top = 20 },
+        size.padding,
+    );
 }
 
 test "Mouse.click_state holds every button" {
