@@ -4076,14 +4076,9 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
 
     try self.setFontSize(size);
 
-    // Update our padding which is dependent on DPI. We only do this for
-    // unbalanced padding since balanced padding is not dependent on DPI.
-    if (self.config.window_padding_balance == .false) {
-        self.size.padding = self.config.scaledPadding(x_dpi, y_dpi);
-    }
-
-    // Force a resize event because the change in padding will affect
-    // pixel-level changes to the renderer and viewport.
+    // Force a resize event because the change in padding, which depends on
+    // the DPI (`updatePadding`), will affect pixel-level changes to the
+    // renderer and viewport.
     try self.resize(self.size.screen);
 }
 
@@ -7419,7 +7414,7 @@ test "window padding: a config update changes the size of an open surface" {
         size.grid(),
     );
 
-    // The same padding gives the same size, so no resize is sent.
+    // The same padding gives the same size. `setCellSize` compares the two.
     {
         var derived = try DerivedConfig.init(alloc, &config);
         defer derived.deinit();
@@ -7443,16 +7438,20 @@ test "window padding: a config update changes the size of an open surface" {
         size.grid(),
     );
 
-    // Balance shares what the grid leaves, and a second update keeps it.
-    config.@"window-padding-balance" = .equal;
-    {
+    // Balance shares what the grid leaves, and a second update keeps it. The
+    // 38px left of the height go to both sides, or below with a capped top.
+    size.screen.height = 1018;
+    config.@"window-padding-y" = .{ .top_left = 10, .bottom_right = 0 };
+    config.@"window-padding-x" = .{ .top_left = 0, .bottom_right = 0 };
+    for ([_]configpkg.Config.WindowPaddingBalance{ .equal, .true }, [_]rendererpkg.Padding{
+        .{ .top = 19, .bottom = 19, .left = 1, .right = 1 },
+        .{ .top = 5, .bottom = 33, .left = 1, .right = 1 },
+    }) |balance, padding| {
+        config.@"window-padding-balance" = balance;
         var derived = try DerivedConfig.init(alloc, &config);
         defer derived.deinit();
         size = derived.paddedSize(size, 144, 144);
-        try testing.expectEqual(
-            rendererpkg.Padding{ .top = 10, .bottom = 10, .left = 21, .right = 21 },
-            size.padding,
-        );
+        try testing.expectEqual(padding, size.padding);
         try testing.expectEqual(size, derived.paddedSize(size, 144, 144));
     }
 
@@ -7463,7 +7462,10 @@ test "window padding: a config update changes the size of an open surface" {
         defer derived.deinit();
         size = derived.paddedSize(size, 144, 144);
     }
-    try testing.expectEqual(20, size.padding.left);
+    try testing.expectEqual(
+        rendererpkg.Padding{ .top = 20 },
+        size.padding,
+    );
 }
 
 test "Mouse.click_state holds every button" {

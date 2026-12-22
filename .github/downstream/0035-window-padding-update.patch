@@ -1,32 +1,35 @@
-From 7efa09ff3af0ca0b832cca8915b4084d6069bca5 Mon Sep 17 00:00:00 2001
+From afe3d6cb3fffec0b85b9b0645f69406a1419677d Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
-Date: Tue, 22 Dec 2026 22:11:48 +0900
+Date: Tue, 22 Dec 2026 22:21:00 +0900
 Subject: [PATCH] surface: give an open surface its new window padding at a
  config update
 
 A config update stored the new window-padding-x and window-padding-y,
-but the surface kept the padding of its start until the content scale
-changed. Upstream documents this. Macterm has a slider for the padding,
-and the open panes must follow it.
+but with window-padding-balance off (the default) an open surface kept
+its old padding until the content scale changed. Upstream documents
+this. Macterm has a slider for the padding, and the open panes must
+follow it.
 
 Each config update already goes through setCellSize, which sends the
 size of the surface to the terminal. setCellSize and resize now take the
-padding from the config (updatePadding), with window-padding-balance on
-or off. So the update sends one resize with the new padding, as for a
-resize of the window: the pty, the terminal and the renderer get the new
-size.
+padding from the config (updatePadding), with balance on or off. So the
+update sends one resize with the new padding, on the path of a change of
+the cell size: the pty and the terminal get it, then the renderer.
+
+An embedder that refuses a very small grid must also limit the padding:
+a large padding now makes the grid of an open surface small.
 
 setCellSize sent that resize also when nothing changed. Each reload of
 the config then ended synchronized output and sent a size report to a
 program with mode 2048. It now sends the resize only when the size of
 the surface changed.
 ---
- src/Surface.zig       | 115 ++++++++++++++++++++++++++++++++++++++----
- src/config/Config.zig |   6 +--
- 2 files changed, 108 insertions(+), 13 deletions(-)
+ src/Surface.zig       | 133 ++++++++++++++++++++++++++++++++++++------
+ src/config/Config.zig |   6 +-
+ 2 files changed, 118 insertions(+), 21 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 9bc86c2e7..2fce0d39e 100644
+index 9bc86c2e7..3802d009e 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -476,6 +476,22 @@ const DerivedConfig = struct {
@@ -101,7 +104,25 @@ index 9bc86c2e7..2fce0d39e 100644
  }
  
  /// Called to set the preedit state for character input. Preedit is used
-@@ -7369,6 +7390,82 @@ test "queueIo frees allocated writes in readonly mode" {
+@@ -4055,14 +4076,9 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
+ 
+     try self.setFontSize(size);
+ 
+-    // Update our padding which is dependent on DPI. We only do this for
+-    // unbalanced padding since balanced padding is not dependent on DPI.
+-    if (self.config.window_padding_balance == .false) {
+-        self.size.padding = self.config.scaledPadding(x_dpi, y_dpi);
+-    }
+-
+-    // Force a resize event because the change in padding will affect
+-    // pixel-level changes to the renderer and viewport.
++    // Force a resize event because the change in padding, which depends on
++    // the DPI (`updatePadding`), will affect pixel-level changes to the
++    // renderer and viewport.
+     try self.resize(self.size.screen);
+ }
+ 
+@@ -7369,6 +7385,89 @@ test "queueIo frees allocated writes in readonly mode" {
      } }, .unlocked);
  }
  
@@ -134,7 +155,7 @@ index 9bc86c2e7..2fce0d39e 100644
 +        size.grid(),
 +    );
 +
-+    // The same padding gives the same size, so no resize is sent.
++    // The same padding gives the same size. `setCellSize` compares the two.
 +    {
 +        var derived = try DerivedConfig.init(alloc, &config);
 +        defer derived.deinit();
@@ -158,16 +179,20 @@ index 9bc86c2e7..2fce0d39e 100644
 +        size.grid(),
 +    );
 +
-+    // Balance shares what the grid leaves, and a second update keeps it.
-+    config.@"window-padding-balance" = .equal;
-+    {
++    // Balance shares what the grid leaves, and a second update keeps it. The
++    // 38px left of the height go to both sides, or below with a capped top.
++    size.screen.height = 1018;
++    config.@"window-padding-y" = .{ .top_left = 10, .bottom_right = 0 };
++    config.@"window-padding-x" = .{ .top_left = 0, .bottom_right = 0 };
++    for ([_]configpkg.Config.WindowPaddingBalance{ .equal, .true }, [_]rendererpkg.Padding{
++        .{ .top = 19, .bottom = 19, .left = 1, .right = 1 },
++        .{ .top = 5, .bottom = 33, .left = 1, .right = 1 },
++    }) |balance, padding| {
++        config.@"window-padding-balance" = balance;
 +        var derived = try DerivedConfig.init(alloc, &config);
 +        defer derived.deinit();
 +        size = derived.paddedSize(size, 144, 144);
-+        try testing.expectEqual(
-+            rendererpkg.Padding{ .top = 10, .bottom = 10, .left = 21, .right = 21 },
-+            size.padding,
-+        );
++        try testing.expectEqual(padding, size.padding);
 +        try testing.expectEqual(size, derived.paddedSize(size, 144, 144));
 +    }
 +
@@ -178,7 +203,10 @@ index 9bc86c2e7..2fce0d39e 100644
 +        defer derived.deinit();
 +        size = derived.paddedSize(size, 144, 144);
 +    }
-+    try testing.expectEqual(20, size.padding.left);
++    try testing.expectEqual(
++        rendererpkg.Padding{ .top = 20 },
++        size.padding,
++    );
 +}
 +
  test "Mouse.click_state holds every button" {
