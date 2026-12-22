@@ -1,0 +1,428 @@
+From a072af4e7cf33d85a31304490047561aeaddf75f Mon Sep 17 00:00:00 2001
+From: Ethan Lee <ethantlee21@gmail.com>
+Date: Mon, 30 Nov 2026 19:29:42 -0500
+Subject: [PATCH] surface: give the host the drawn zoom and the zoom of the
+ frame on screen
+
+A host that scales its layer while a pinch moves must scale with the
+steps of renderer.Zoom.view, and must know which zoom the frame on the
+layer has. Macterm kept a copy of the view math with no padding, so the
+sharp frame could land up to 1 px from the layer picture, and it took
+the first frame after a send as the frame of that send.
+
+ghostty_surface_zoom_view gives the View that a request draws with on
+the surface now, in points. It sets nothing.
+
+PresentedRegions keeps the View of each frame next to its region
+offsets, and finds the frame on screen with the same rules.
+ghostty_surface_zoom_shown gives that View, in points. On the main
+thread, in an observer of the layer's contents, it is the zoom of the
+frame that IOSurfaceLayer.setSurface just set.
+---
+ include/ghostty.h        |  30 ++++++++++++
+ src/Surface.zig          |  15 ++++++
+ src/apprt/embedded.zig   |  55 ++++++++++++++++++++-
+ src/renderer/Zoom.zig    |  24 ++++++++++
+ src/renderer/generic.zig | 101 +++++++++++++++++++++++++++++++++++----
+ 5 files changed, 215 insertions(+), 10 deletions(-)
+
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 34a0dd872..fa7fa8fdb 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -576,6 +576,16 @@ typedef struct {
+   uint32_t cell_height_px;
+ } ghostty_surface_size_s;
+ 
++// A zoom of a surface's picture as libghostty draws it: a point p of the
++// unzoomed picture draws at scale * p + offset on each axis. In points, from
++// the top-left of the surface, as ghostty_surface_mouse_pos takes them.
++typedef struct {
++  double scale_x;
++  double scale_y;
++  double offset_x;
++  double offset_y;
++} ghostty_surface_zoom_view_s;
++
+ // Config types
+ 
+ // config.Path
+@@ -1291,6 +1301,26 @@ GHOSTTY_API void ghostty_surface_set_zoom(ghostty_surface_t,
+                                           double anchor_y,
+                                           double pan_x,
+                                           double pan_y);
++// The zoom that these values of ghostty_surface_set_zoom draw with on the
++// surface at its size now. It has the whole-pixel cells. It also has the move
++// of less than one pixel that puts the first cell on a whole pixel. This
++// function sets nothing. Call it on the main thread.
++GHOSTTY_API ghostty_surface_zoom_view_s
++ghostty_surface_zoom_view(ghostty_surface_t,
++                          double scale,
++                          double anchor_x,
++                          double anchor_y,
++                          double pan_x,
++                          double pan_y);
++// The zoom that the frame on the surface's layer was drawn with. A frame
++// that libghostty drew before a ghostty_surface_set_zoom and shows after it
++// has the zoom before it. libghostty sets each frame as the layer's contents
++// on the main thread. Call this on the main thread, for example in an
++// observer of the layer's contents, to set a layer transform in the same
++// Core Animation transaction as the frame. Only the Metal renderer knows the
++// frame on the layer; with OpenGL this is the zoom of the frame drawn last.
++GHOSTTY_API ghostty_surface_zoom_view_s
++ghostty_surface_zoom_shown(ghostty_surface_t);
+ // Resolve what ghostty_surface_new would run in a pty for these options, and
+ // start nothing: the command, the command wrapper, the login(1) wrapping of
+ // macOS, the shell integration, the environment and the folder. For a manual
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 3f7e10d92..665d72f9e 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -5088,6 +5088,21 @@ fn zoom(self: *const Surface) rendererpkg.Zoom.View {
+     return self.renderer_state.zoom.view(self.size);
+ }
+ 
++/// The zoom that `request` (in surface pixels, as `setZoom` takes it)
++/// draws with on this surface at its size now (`renderer.Zoom.view`):
++/// whole-pixel cells and the first cell on a whole pixel. A host that
++/// scales a layer by it scales with the same steps as the frame that
++/// libghostty draws next. Main thread only, where the size changes.
++pub fn zoomView(self: *const Surface, request: rendererpkg.Zoom) rendererpkg.Zoom.View {
++    return request.view(self.size);
++}
++
++/// The zoom that the frame on screen was drawn with (see
++/// `Renderer.zoomShown`). Exact on the main thread on macOS.
++pub fn zoomShown(self: *Surface) rendererpkg.Zoom.View {
++    return self.renderer.zoomShown();
++}
++
+ /// Set the zoom of the picture, in surface pixels: `scale` about the
+ /// anchor (`anchor_x`, `anchor_y`), then a move by (`pan_x`, `pan_y`).
+ /// A scale of 1 is no zoom. The values are kept as given and resolved at
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 1dc218cac..2e0328d9f 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -1642,6 +1642,14 @@ pub const CAPI = struct {
+         }
+     };
+ 
++    // ghostty_surface_zoom_view_s
++    const ZoomView = extern struct {
++        scale_x: f64,
++        scale_y: f64,
++        offset_x: f64,
++        offset_y: f64,
++    };
++
+     const SurfaceSize = extern struct {
+         columns: u16,
+         rows: u16,
+@@ -2260,14 +2268,57 @@ pub const CAPI = struct {
+         pan_x: f64,
+         pan_y: f64,
+     ) void {
++        surface.core_surface.setZoom(zoomRequest(surface, scale, anchor_x, anchor_y, pan_x, pan_y));
++    }
++
++    /// The zoom that these values of `ghostty_surface_set_zoom` draw with
++    /// on the surface now, in points. See `CoreSurface.zoomView`.
++    export fn ghostty_surface_zoom_view(
++        surface: *Surface,
++        scale: f64,
++        anchor_x: f64,
++        anchor_y: f64,
++        pan_x: f64,
++        pan_y: f64,
++    ) ZoomView {
++        const request = zoomRequest(surface, scale, anchor_x, anchor_y, pan_x, pan_y);
++        return zoomViewInPoints(surface, surface.core_surface.zoomView(request));
++    }
++
++    /// The zoom of the frame on screen, in points. See
++    /// `CoreSurface.zoomShown`.
++    export fn ghostty_surface_zoom_shown(surface: *Surface) ZoomView {
++        return zoomViewInPoints(surface, surface.core_surface.zoomShown());
++    }
++
++    /// A zoom request in surface pixels from values in points.
++    fn zoomRequest(
++        surface: *Surface,
++        scale: f64,
++        anchor_x: f64,
++        anchor_y: f64,
++        pan_x: f64,
++        pan_y: f64,
++    ) renderer.Zoom {
+         const content = surface.getContentScale() catch apprt.ContentScale{ .x = 1, .y = 1 };
+-        surface.core_surface.setZoom(.{
++        return .{
+             .scale = scale,
+             .anchor_x = anchor_x * content.x,
+             .anchor_y = anchor_y * content.y,
+             .pan_x = pan_x * content.x,
+             .pan_y = pan_y * content.y,
+-        });
++        };
++    }
++
++    fn zoomViewInPoints(surface: *Surface, view: renderer.Zoom.View) ZoomView {
++        const content = surface.getContentScale() catch apprt.ContentScale{ .x = 1, .y = 1 };
++        const v = view.inPoints(content.x, content.y);
++        return .{
++            .scale_x = v.scale_x,
++            .scale_y = v.scale_y,
++            .offset_x = v.offset_x,
++            .offset_y = v.offset_y,
++        };
+     }
+ 
+     /// Update the focused state of a surface.
+diff --git a/src/renderer/Zoom.zig b/src/renderer/Zoom.zig
+index 6cc93c277..1f1fffd1d 100644
+--- a/src/renderer/Zoom.zig
++++ b/src/renderer/Zoom.zig
+@@ -186,6 +186,15 @@ pub const View = struct {
+             .y = (y - self.offset_y) / self.scale_y,
+         };
+     }
++
++    /// The same zoom for points that are `content_x` and `content_y`
++    /// surface pixels each (the content scale). Only the offsets change.
++    pub fn inPoints(self: View, content_x: f64, content_y: f64) View {
++        var v = self;
++        v.offset_x /= content_x;
++        v.offset_y /= content_y;
++        return v;
++    }
+ };
+ 
+ test "pane zoom: identity changes no point" {
+@@ -324,6 +333,21 @@ const test_size: size.Size = .{
+     .padding = .{ .top = 8, .bottom = 8, .left = 5, .right = 5 },
+ };
+ 
++test "pane zoom: a view in points draws each point where the view in pixels does" {
++    const v = view(.{ .scale = 2.2, .anchor_x = 300, .anchor_y = 200, .pan_x = -45, .pan_y = 17 }, test_size);
++    const pt = v.inPoints(2, 2);
++    try testing.expectEqual(v.scale_x, pt.scale_x);
++    try testing.expectEqual(v.scale_y, pt.scale_y);
++    const points = [_][2]f64{ .{ 0, 0 }, .{ 13.5, 290 }, .{ 401, 17.25 } };
++    for (points) |p| {
++        const px = v.forward(p[0] * 2, p[1] * 2);
++        const there = pt.forward(p[0], p[1]);
++        try testing.expectApproxEqAbs(px.x, there.x * 2, 1e-9);
++        try testing.expectApproxEqAbs(px.y, there.y * 2, 1e-9);
++    }
++    try testing.expect(View.identity.inPoints(2, 2).isIdentity());
++}
++
+ test "pane zoom: view of no zoom is the identity" {
+     try testing.expect(view(.{}, test_size).isIdentity());
+     try testing.expect(view(.{ .scale = 0.5 }, test_size).isIdentity());
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 04cc7d184..2f82018cc 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -62,6 +62,10 @@ const log = std.log.scoped(.generic_renderer);
+ /// (`framePresented`) does. An API that does neither (OpenGL, today)
+ /// publishes nothing, and its hit tests don't undo region offsets.
+ ///
++/// It also keeps the zoom each frame was drawn with (`renderer.Zoom.View`),
++/// for the host to place a layer transform from the frame on screen
++/// (`zoomShown`). The same rules decide which frame that is.
++///
+ /// Guarded by its own mutex rather than the renderer state mutex, which
+ /// drawFrame can't take: it holds `draw_mutex` and runs on the main thread
+ /// too, while updateFrame takes the state mutex and then `draw_mutex`. This
+@@ -560,6 +564,7 @@ fn PresentedRegions(comptime slots: usize) type {
+ 
+         mutex: std.Io.Mutex = .init,
+         presented: RegionShifts = .{},
++        presented_zoom: renderer.Zoom.View = .identity,
+         frames: [slots]Frame = @splat(.{}),
+ 
+         const Frame = struct {
+@@ -567,11 +572,19 @@ fn PresentedRegions(comptime slots: usize) type {
+             /// (`targetIdentity`), or 0 where the API can't say.
+             target: usize = 0,
+             shifts: RegionShifts = .{},
++            zoom: renderer.Zoom.View = .identity,
+         };
+ 
+         /// A frame was drawn to `target` in swap chain slot `slot` with
+-        /// these offsets.
+-        pub fn drew(self: *Self, io: std.Io, slot: usize, target: usize, shifts: RegionShifts) void {
++        /// these offsets and this zoom.
++        pub fn drew(
++            self: *Self,
++            io: std.Io,
++            slot: usize,
++            target: usize,
++            shifts: RegionShifts,
++            zoom: renderer.Zoom.View,
++        ) void {
+             self.mutex.lockUncancelable(io);
+             defer self.mutex.unlock(io);
+             // A rebuilt swap chain can reuse a released target's name; only
+@@ -579,7 +592,7 @@ fn PresentedRegions(comptime slots: usize) type {
+             if (target != 0) for (&self.frames) |*frame| {
+                 if (frame.target == target) frame.target = 0;
+             };
+-            self.frames[slot] = .{ .target = target, .shifts = shifts };
++            self.frames[slot] = .{ .target = target, .shifts = shifts, .zoom = zoom };
+         }
+ 
+         /// The terminal scrolled these regions after every frame drawn so
+@@ -603,6 +616,7 @@ fn PresentedRegions(comptime slots: usize) type {
+             self.mutex.lockUncancelable(io);
+             defer self.mutex.unlock(io);
+             self.presented = self.frames[slot].shifts;
++            self.presented_zoom = self.frames[slot].zoom;
+         }
+ 
+         /// The offsets of the frame on screen: the one drawn to `shown`,
+@@ -622,6 +636,17 @@ fn PresentedRegions(comptime slots: usize) type {
+             };
+             return self.presented;
+         }
++
++        /// The zoom of the frame on screen, found as `get` finds its
++        /// offsets.
++        pub fn getZoom(self: *Self, io: std.Io, shown: usize) renderer.Zoom.View {
++            self.mutex.lockUncancelable(io);
++            defer self.mutex.unlock(io);
++            if (shown != 0) for (self.frames) |frame| {
++                if (frame.target == shown) return frame.zoom;
++            };
++            return self.presented_zoom;
++        }
+     };
+ }
+ 
+@@ -2385,6 +2410,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             return self.presented_regions.get(global.io(), shown);
+         }
+ 
++        /// The zoom that the frame on screen was drawn with
++        /// (`renderer.Zoom.view`). A frame that was drawn before a
++        /// `Surface.setZoom` and shows after it has the zoom before it.
++        ///
++        /// The layer's contents change on the main thread on macOS. Read
++        /// there, when the contents change, this is the zoom of the new
++        /// frame, and a host can set a layer transform in the same Core
++        /// Animation transaction. A graphics API with no `shownTarget`
++        /// (OpenGL) gives the zoom of the frame presented last. Takes only
++        /// the lock that guards the frames (see `PresentedRegions`).
++        pub fn zoomShown(self: *Self) renderer.Zoom.View {
++            const shown: usize = if (@hasDecl(GraphicsAPI, "shownTarget"))
++                self.api.shownTarget()
++            else
++                0;
++            return self.presented_regions.getZoom(global.io(), shown);
++        }
++
+         /// True when the graphics API can let the system take the memory of
+         /// a render target (`Target.setVolatile`) and can say which target
+         /// the layer shows (`shownTarget`). See `IdleTargets`.
+@@ -3466,6 +3509,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 else
+                     0,
+                 self.drawnRegionShifts(),
++                self.zoom_view,
+             );
+ 
+             {
+@@ -5466,7 +5510,7 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
+ 
+     // Drawn is not shown: until the frame is presented, the one before it
+     // is on screen.
+-    regions.drew(io, 0, 100, at(30));
++    regions.drew(io, 0, 100, at(30), .identity);
+     try testing.expectEqual(0, offset(&regions, 0));
+     regions.present(io, 0);
+     try testing.expectEqual(30, offset(&regions, 0));
+@@ -5474,7 +5518,7 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
+ 
+     // The next frame, drawn 10px further into the ease, is presented, but
+     // the layer is still showing the first: the layer decides.
+-    regions.drew(io, 1, 101, at(20));
++    regions.drew(io, 1, 101, at(20), .identity);
+     regions.present(io, 1);
+     try testing.expectEqual(30, offset(&regions, 100));
+     try testing.expectEqual(20, offset(&regions, 101));
+@@ -5488,13 +5532,13 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
+     try testing.expectEqual(60, offset(&regions, 0));
+ 
+     // A frame drawn after the scroll drew it in already.
+-    regions.drew(io, 2, 102, at(45));
++    regions.drew(io, 2, 102, at(45), .identity);
+     regions.present(io, 2);
+     try testing.expectEqual(45, offset(&regions, 102));
+ 
+     // A rebuilt swap chain reuses a target's name: the frame drawn to it
+     // last is the one that answers.
+-    regions.drew(io, 1, 100, at(12));
++    regions.drew(io, 1, 100, at(12), .identity);
+     try testing.expectEqual(12, offset(&regions, 100));
+ 
+     // A target the layer shows that no frame here was drawn to (one from a
+@@ -5502,12 +5546,53 @@ test "PresentedRegions answers with the offsets of the frame on screen" {
+     try testing.expectEqual(45, offset(&regions, 999));
+ 
+     // Once the animation has settled there is nothing to undo.
+-    regions.drew(io, 0, 103, .{ .screen = .alternate, .cols = 10, .rows = 8 });
++    regions.drew(io, 0, 103, .{ .screen = .alternate, .cols = 10, .rows = 8 }, .identity);
+     regions.present(io, 0);
+     try testing.expectEqual(0, offset(&regions, 103));
+     try testing.expectEqual(0, offset(&regions, 0));
+ }
+ 
++test "pane zoom: the zoom shown is the zoom of the frame on screen" {
++    const testing = std.testing;
++    const io = testing.io;
++    const View = renderer.Zoom.View;
++
++    var frames: PresentedRegions(3) = .{};
++    const at = struct {
++        fn at(scale: f64) View {
++            return .{ .scale = scale, .scale_x = scale, .scale_y = scale, .offset_x = -10 * scale };
++        }
++    }.at;
++
++    // Before a frame shows, the zoom is none.
++    try testing.expect(frames.getZoom(io, 0).isIdentity());
++
++    // A frame drawn at 2x is not shown until the layer shows it.
++    frames.drew(io, 0, 100, .{}, at(2));
++    try testing.expect(frames.getZoom(io, 0).isIdentity());
++    try testing.expectEqual(at(2), frames.getZoom(io, 100));
++    frames.present(io, 0);
++    try testing.expectEqual(at(2), frames.getZoom(io, 0));
++
++    // The host sets 3x. A frame drawn before that (still at 2x) shows
++    // after it: the layer's frame has 2x, not the zoom set last.
++    frames.drew(io, 1, 101, .{}, at(2));
++    frames.present(io, 1);
++    try testing.expectEqual(at(2), frames.getZoom(io, 101));
++    frames.drew(io, 2, 102, .{}, at(3));
++    try testing.expectEqual(at(2), frames.getZoom(io, 101));
++    try testing.expectEqual(at(3), frames.getZoom(io, 102));
++
++    // A rebuilt swap chain reuses a target's name: the frame drawn to it
++    // last answers.
++    frames.drew(io, 0, 101, .{}, .identity);
++    try testing.expect(frames.getZoom(io, 101).isIdentity());
++
++    // A target that no frame here was drawn to falls back to the frame
++    // presented last.
++    try testing.expectEqual(at(2), frames.getZoom(io, 999));
++}
++
+ test "IdleTargets makes volatile the slots that drew nothing for a second" {
+     const testing = std.testing;
+     const ms = std.time.ns_per_ms;
+-- 
+2.54.0 (Apple Git-157)
+
