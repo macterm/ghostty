@@ -221,10 +221,11 @@ const Search = struct {
     /// earlier search (apprt.surface.Message.SearchCount).
     generation: u32,
 
-    /// Set before the join below. The search thread's pushes to the
-    /// surface mailbox give up then, because the app thread that drains
-    /// that mailbox waits in the join. This is true at the end of a
-    /// search with the surface open as well as at a surface close.
+    /// Set before the join below. Every push of the search thread gives up
+    /// then: the app thread, which drains the surface mailbox, waits in the
+    /// join, and the renderer thread can wait on that full mailbox. This is
+    /// true at the end of a search with the surface open as well as at a
+    /// surface close.
     stopping: std.atomic.Value(bool) = .init(false),
 
     pub fn deinit(self: *Search) void {
@@ -1667,7 +1668,11 @@ fn searchCallback_(
                 arena.deinit();
                 return;
             }
-            try self.renderer_thread.wakeup.notify();
+
+            // The renderer owns the arena now, so an error here must not
+            // reach the errdefer above.
+            self.renderer_thread.wakeup.notify() catch |err|
+                log.warn("error notifying the renderer of search matches err={}", .{err});
         },
 
         .selected_match => |selected_| {

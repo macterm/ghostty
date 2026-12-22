@@ -1,4 +1,4 @@
-From e0aaba4384ea5d7d6875d9df9cc3745a18b41b17 Mon Sep 17 00:00:00 2001
+From c8986e6ae4566938979b73eeb2557e6821efb3eb Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
 Date: Wed, 30 Sep 2026 10:18:24 -0400
 Subject: [PATCH] termio: give up a blocked mailbox push when its consumer
@@ -43,8 +43,8 @@ flag before it frees its inspector, because that pushes to the renderer
 mailbox. A message dropped this way was for a surface being torn down; the
 fast `.instant` path and the normal blocking behavior are unchanged.
 
-These pushes keep `.forever`, because a surface close cannot stop their consumer
-while they wait:
+At a close, these pushes keep `.forever`, because a surface close cannot
+stop their consumer while they wait:
 
 - The app thread's pushes to the renderer and search mailboxes (Surface.zig,
   embedded.zig). The app thread is the thread that runs the teardown, so it
@@ -79,7 +79,7 @@ drains. For that, the consumer's own mailbox must be full too. This is a
 property of every push from the app thread to those threads, not of the
 search only.
 ---
- src/Surface.zig                   | 167 +++++++++++++++++++++---------
+ src/Surface.zig                   | 174 +++++++++++++++++++++---------
  src/apprt/embedded.zig            |   5 +
  src/apprt/surface.zig             |  14 ++-
  src/datastruct/blocking_queue.zig |  67 ++++++++++++
@@ -90,10 +90,10 @@ search only.
  src/termio/Termio.zig             |  10 +-
  src/termio/mailbox.zig            |   8 +-
  src/termio/stream_handler.zig     |  14 ++-
- 11 files changed, 267 insertions(+), 64 deletions(-)
+ 11 files changed, 273 insertions(+), 65 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 612ffc46c..0e16b0985 100644
+index 612ffc46c..352bc6118 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -184,6 +184,9 @@ command_timer: ?std.Io.Timestamp = null,
@@ -106,7 +106,7 @@ index 612ffc46c..0e16b0985 100644
  /// Used to rate limit BEL handling.
  last_bell_time: ?std.Io.Timestamp = null,
  
-@@ -211,7 +214,19 @@ const Search = struct {
+@@ -211,7 +214,20 @@ const Search = struct {
      state: terminal.search.Thread,
      thread: std.Thread,
  
@@ -114,10 +114,11 @@ index 612ffc46c..0e16b0985 100644
 +    /// earlier search (apprt.surface.Message.SearchCount).
 +    generation: u32,
 +
-+    /// Set before the join below. The search thread's pushes to the
-+    /// surface mailbox give up then, because the app thread that drains
-+    /// that mailbox waits in the join. This is true at the end of a
-+    /// search with the surface open as well as at a surface close.
++    /// Set before the join below. Every push of the search thread gives up
++    /// then: the app thread, which drains the surface mailbox, waits in the
++    /// join, and the renderer thread can wait on that full mailbox. This is
++    /// true at the end of a search with the surface open as well as at a
++    /// surface close.
 +    stopping: std.atomic.Value(bool) = .init(false),
 +
      pub fn deinit(self: *Search) void {
@@ -126,7 +127,7 @@ index 612ffc46c..0e16b0985 100644
          // Notify the thread to stop
          self.state.stop.notify() catch |err| log.err(
              "error notifying search thread to stop, may stall err={}",
-@@ -830,6 +845,11 @@ pub fn init(
+@@ -830,6 +846,11 @@ pub fn init(
  }
  
  pub fn deinit(self: *Surface) void {
@@ -138,7 +139,7 @@ index 612ffc46c..0e16b0985 100644
      // Stop search thread
      if (self.search) |*s| s.deinit();
  
-@@ -1228,23 +1248,75 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+@@ -1228,23 +1249,75 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
          },
  
          .search_total => |v| {
@@ -216,7 +217,7 @@ index 612ffc46c..0e16b0985 100644
  fn selectionScrollTick(self: *Surface) !void {
      // If we're no longer active then we don't do anything.
      if (!self.selection_scroll_active) return;
-@@ -1503,6 +1575,16 @@ fn searchCallback_(
+@@ -1503,6 +1576,16 @@ fn searchCallback_(
      event: terminal.search.Thread.Event,
  ) !void {
      // NOTE: This runs on the search thread.
@@ -233,7 +234,7 @@ index 612ffc46c..0e16b0985 100644
  
      switch (event) {
          .viewport_matches => |matches_unowned| {
-@@ -1513,14 +1595,17 @@ fn searchCallback_(
+@@ -1513,15 +1596,22 @@ fn searchCallback_(
              const matches = try alloc.dupe(terminal.highlight.Flattened, matches_unowned);
              for (matches) |*m| m.* = try m.clone(alloc);
  
@@ -246,15 +247,21 @@ index 612ffc46c..0e16b0985 100644
                  } },
 -                .forever,
 -            );
+-            try self.renderer_thread.wakeup.notify();
 +                .{ .abort = &search.stopping },
 +            ) == 0) {
 +                arena.deinit();
 +                return;
 +            }
-             try self.renderer_thread.wakeup.notify();
++
++            // The renderer owns the arena now, so an error here must not
++            // reach the errdefer above.
++            self.renderer_thread.wakeup.notify() catch |err|
++                log.warn("error notifying the renderer of search matches err={}", .{err});
          },
  
-@@ -1532,32 +1617,38 @@ fn searchCallback_(
+         .selected_match => |selected_| {
+@@ -1532,32 +1622,38 @@ fn searchCallback_(
                  const alloc = arena.allocator();
                  const match = try sel.highlight.clone(alloc);
  
@@ -301,7 +308,7 @@ index 612ffc46c..0e16b0985 100644
                  );
              }
  
-@@ -1566,39 +1657,19 @@ fn searchCallback_(
+@@ -1566,39 +1662,19 @@ fn searchCallback_(
  
          .total_matches => |total| {
              _ = self.surfaceMailbox().push(
@@ -350,7 +357,7 @@ index 612ffc46c..0e16b0985 100644
          // Unhandled, so far.
          .complete => {},
      }
-@@ -5281,10 +5352,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+@@ -5281,10 +5357,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
              // that GUIs can clean up stale stuff.
              const performed = self.search != null;
  
@@ -362,7 +369,7 @@ index 612ffc46c..0e16b0985 100644
  
              _ = try self.rt_app.performAction(
                  .{ .surface = self },
-@@ -5311,6 +5379,10 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+@@ -5311,6 +5384,10 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
                          .event_userdata = self,
                      }),
                      .thread = undefined,
@@ -373,7 +380,7 @@ index 612ffc46c..0e16b0985 100644
                  };
                  const s: *Search = &self.search.?;
                  errdefer s.state.deinit();
-@@ -5327,8 +5399,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+@@ -5327,8 +5404,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
  
              // Zero-length text means stop searching.
              if (text.len == 0) {
