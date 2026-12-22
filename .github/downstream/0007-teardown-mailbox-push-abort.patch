@@ -25,29 +25,59 @@ first), its termio-mailbox fallback (drained by the very IO thread that is
 joining it), and the IO thread's own pushes to the app mailbox (child
 exited, password input, and the resize it mails the renderer).
 
+More producers have it on threads that the teardown waits for:
+
+- The renderer thread and the GPU's frame completion handler push to the
+  app mailbox (a changed health in frameCompleted, and the redraw after an
+  OpenGL frame). The app thread joins the renderer thread, and the
+  renderer's deinit waits for the frames in flight.
+- The search thread pushes its results to the app mailbox, and the app
+  thread joins it first.
+
 renderer.State gets a `closing` flag the surface sets before it joins
 anything, and BlockingQueue.Timeout gets `.abort`: wait like `.forever`,
 but give up once the flag is set, polling it every 5ms so the setter need
-not know the queue. Every push above uses it. A message dropped this way
-was for a surface being torn down; the fast `.instant` path and the normal
-blocking behavior are unchanged.
+not know the queue. Every push above uses it. The embedded surface sets the
+flag before it frees its inspector, because that pushes to the renderer
+mailbox. A message dropped this way was for a surface being torn down; the
+fast `.instant` path and the normal blocking behavior are unchanged.
+
+These pushes keep `.forever`, because a surface close cannot stop their consumer
+while they wait:
+
+- The app thread's pushes to the renderer and search mailboxes (Surface.zig,
+  embedded.zig). The app thread is the thread that runs the teardown, so it
+  is not in such a push when it joins. The one push in the teardown itself
+  is the inspector's, above: the renderer thread still runs then.
+- The search thread's pushes to the renderer mailbox. The search thread is
+  joined before the renderer thread is told to stop.
+- The CoreText shaper's push to its CFRelease thread. The shaper owns that
+  thread and stops it only in its own deinit.
+- StreamHandler.rendererMessageWriter. Nothing calls it, and it does not
+  compile (its pushes have no `io`), so it never runs.
+
+This covers the teardown of a surface only. The end of a search with the
+surface open joins the search thread too, and does not set the flag.
 
 Reproduced with a debug build against a pane whose session emits a burst
 of ~150k title reports while a second pane mirrors it: closing the mirror
 with cmd+W mid-burst hangs the unpatched app indefinitely in that exact
 stack, and completes with this patch.
 ---
- src/Surface.zig                   |  5 +++
- src/datastruct/blocking_queue.zig | 67 +++++++++++++++++++++++++++++++
- src/renderer/State.zig            | 12 ++++++
- src/termio/Exec.zig               | 13 ++++--
- src/termio/Termio.zig             | 10 +++--
- src/termio/mailbox.zig            |  8 +++-
- src/termio/stream_handler.zig     | 14 ++++++-
- 7 files changed, 119 insertions(+), 10 deletions(-)
+ src/Surface.zig                   | 22 ++++++++++---
+ src/apprt/embedded.zig            |  5 +++
+ src/datastruct/blocking_queue.zig | 67 +++++++++++++++++++++++++++++++++++++++
+ src/renderer/State.zig            | 15 +++++++++
+ src/renderer/generic.zig          |  7 ++--
+ src/renderer/opengl/Frame.zig     |  9 ++++--
+ src/termio/Exec.zig               | 13 +++++---
+ src/termio/Termio.zig             | 10 ++++--
+ src/termio/mailbox.zig            |  8 ++++-
+ src/termio/stream_handler.zig     | 14 ++++++--
+ 10 files changed, 151 insertions(+), 19 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index fca29432f..d704928ef 100644
+index 612ffc46c..80ed46fc9 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -830,6 +830,11 @@ pub fn init(
@@ -61,6 +91,77 @@ index fca29432f..d704928ef 100644
 +
      // Stop search thread
      if (self.search) |*s| s.deinit();
+ 
+@@ -1503,6 +1508,13 @@ fn searchCallback_(
+     event: terminal.search.Thread.Event,
+ ) !void {
+     // NOTE: This runs on the search thread.
++    //
++    // The surface closes by joining this thread on the app thread, so a push
++    // to the surface mailbox, which the app thread drains, gives up then
++    // (renderer.State.closing). A push to the renderer mailbox can wait
++    // forever: the renderer thread is joined after this one, so it still
++    // drains its mailbox. The end of a search with the surface open joins
++    // this thread too, and the flag is not set then.
+ 
+     switch (event) {
+         .viewport_matches => |matches_unowned| {
+@@ -1544,7 +1556,7 @@ fn searchCallback_(
+                 // Send the selected index to the surface mailbox
+                 _ = self.surfaceMailbox().push(
+                     .{ .search_selected = sel.idx },
+-                    .forever,
++                    .{ .abort = &self.renderer_state.closing },
+                 );
+             } else {
+                 // Reset our selected match
+@@ -1557,7 +1569,7 @@ fn searchCallback_(
+                 // Reset the selected index
+                 _ = self.surfaceMailbox().push(
+                     .{ .search_selected = null },
+-                    .forever,
++                    .{ .abort = &self.renderer_state.closing },
+                 );
+             }
+ 
+@@ -1567,7 +1579,7 @@ fn searchCallback_(
+         .total_matches => |total| {
+             _ = self.surfaceMailbox().push(
+                 .{ .search_total = total },
+-                .forever,
++                .{ .abort = &self.renderer_state.closing },
+             );
+         },
+ 
+@@ -1591,11 +1603,11 @@ fn searchCallback_(
+             // Reset search totals in the surface
+             _ = self.surfaceMailbox().push(
+                 .{ .search_total = null },
+-                .forever,
++                .{ .abort = &self.renderer_state.closing },
+             );
+             _ = self.surfaceMailbox().push(
+                 .{ .search_selected = null },
+-                .forever,
++                .{ .abort = &self.renderer_state.closing },
+             );
+         },
+ 
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index fa7299f2f..4f2a6e424 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -801,6 +801,11 @@ pub const Surface = struct {
+     }
+ 
+     pub fn deinit(self: *Surface) void {
++        // The inspector's push below waits for the renderer thread, and
++        // that thread can wait on a full app mailbox. Set the flag first, so
++        // that its pushes give up (renderer.State.closing).
++        self.core_surface.renderer_state.closing.store(true, .release);
++
+         // Shut down our inspector
+         self.freeInspector();
  
 diff --git a/src/datastruct/blocking_queue.zig b/src/datastruct/blocking_queue.zig
 index 883b33cf9..4c5891fef 100644
@@ -154,10 +255,10 @@ index 883b33cf9..4c5891fef 100644
 +    try testing.expectEqual(@as(Q.Size, 1), q.push(io, 2, .{ .abort = &flag }));
 +}
 diff --git a/src/renderer/State.zig b/src/renderer/State.zig
-index 118422147..586e2405e 100644
+index 118422147..bb99ed447 100644
 --- a/src/renderer/State.zig
 +++ b/src/renderer/State.zig
-@@ -33,6 +33,18 @@ preedit: ?Preedit = null,
+@@ -33,6 +33,21 @@ preedit: ?Preedit = null,
  /// need about the mouse.
  mouse: Mouse = .{},
  
@@ -170,12 +271,55 @@ index 118422147..586e2405e 100644
 +/// the termio queue on the very thread that joins the read thread, and
 +/// the app thread drains its mailbox only between ticks, not while it
 +/// waits in `Surface.deinit` — so the join it holds up never completes
-+/// either (thdxg/macterm#464). Read without the mutex.
++/// either (thdxg/macterm#464). The search thread, the renderer thread and
++/// the GPU's frame completion handler push to the surface mailbox with it
++/// too: the app thread joins the threads and waits for the frames in
++/// flight. Read without the mutex.
 +closing: std.atomic.Value(bool) = .init(false),
 +
  /// The number of threads currently waiting to acquire `mutex` via
  /// `lockDemand`. This is not protected by the mutex; it is read by
  /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 75a73c014..02a4428f0 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -2598,10 +2598,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 self.health.store(health, .seq_cst);
+ 
+                 // Our health value changed, so we notify the surface so that it
+-                // can do something about it.
++                // can do something about it. Not forever: on teardown the
++                // app thread that drains this queue joins the renderer
++                // thread and then waits for the frame we release below
++                // (renderer.State.closing).
+                 _ = self.surface_mailbox.push(.{
+                     .renderer_health = health,
+-                }, .{ .forever = {} });
++                }, .{ .abort = &self.surface_mailbox.surface.renderer_state.closing });
+             }
+ 
+             // Always release our semaphore. The swap chain is
+diff --git a/src/renderer/opengl/Frame.zig b/src/renderer/opengl/Frame.zig
+index eae6c6bf6..5be526821 100644
+--- a/src/renderer/opengl/Frame.zig
++++ b/src/renderer/opengl/Frame.zig
+@@ -91,8 +91,13 @@ pub fn complete(self: *const Self, sync: bool) void {
+     if (presented_frame) |frame| {
+         self.renderer.pushFrame(frame);
+ 
+-        // Notify the surface that it should redraw
+-        _ = self.renderer.surface_mailbox.push(.redraw, .{ .forever = {} });
++        // Notify the surface that it should redraw. Not forever: on
++        // teardown the app thread that drains this queue joins this thread
++        // (renderer.State.closing).
++        const mailbox = self.renderer.surface_mailbox;
++        _ = mailbox.push(.redraw, .{
++            .abort = &mailbox.surface.renderer_state.closing,
++        });
+     }
+ 
+     // Report the health to the renderer.
 diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
 index 2facd6fdc..8a26db72a 100644
 --- a/src/termio/Exec.zig

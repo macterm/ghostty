@@ -3657,10 +3657,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.health.store(health, .seq_cst);
 
                 // Our health value changed, so we notify the surface so that it
-                // can do something about it.
+                // can do something about it. Not forever: on teardown the
+                // app thread that drains this queue joins the renderer
+                // thread and then waits for the frame we release below
+                // (renderer.State.closing).
                 _ = self.surface_mailbox.push(.{
                     .renderer_health = health,
-                }, .{ .forever = {} });
+                }, .{ .abort = &self.surface_mailbox.surface.renderer_state.closing });
             }
 
             // Always release our semaphore. The swap chain is
