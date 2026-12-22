@@ -2416,6 +2416,26 @@ keybind: Keybinds = .{},
 ///   * `end` - Insert the new tab at the end of the tab list.
 @"window-new-tab-position": WindowNewTabPosition = .current,
 
+/// Which tab to focus after the currently focused tab is closed.
+///
+/// Valid values:
+///
+///   * `right` - Focus the tab to the right of the closed tab. This is the
+///     default.
+///
+///   * `left` - Focus the tab to the left of the closed tab.
+///
+/// Left and right refer to the tab bar as displayed, so they keep their
+/// meaning in right-to-left locales where the tab bar is mirrored.
+///
+/// If the closed tab is on the far edge in the chosen direction (the
+/// leftmost tab with `left`, or the rightmost tab with `right`), focus
+/// falls back to the only available neighbor. Closing a tab that is not
+/// currently focused never changes which tab is focused.
+///
+/// Available since: 1.5.0
+@"window-close-tab-focus": WindowCloseTabFocus = .right,
+
 /// Whether to show the tab bar.
 ///
 /// Valid values:
@@ -3166,6 +3186,12 @@ keybind: Keybinds = .{},
 /// or omitted, the current size of that dimension is kept. Sizes smaller
 /// than 40 columns by 10 rows are raised to that size so that a program
 /// can't shrink the window to hide its output.
+///
+/// This also allows DECCOLM (DEC mode 3) to resize the window to 80 or
+/// 132 columns.
+///
+/// The window resizes shortly after the request, so a program that draws
+/// immediately may still draw at the old size.
 ///
 /// The request is ignored if the terminal is in a split, in a window with
 /// multiple tabs, or the quick terminal, or if the window manager controls
@@ -4123,8 +4149,7 @@ term: []const u8 = "xterm-ghostty",
 ///    beta testing by thousands of people. It is generally stable but
 ///    will likely have more bugs than the stable channel.
 ///
-/// Changing this configuration requires a full restart of
-/// Ghostty to take effect.
+/// Changing this value at runtime takes effect at the next update check.
 ///
 /// This only works on macOS since only macOS has an auto-update feature.
 @"auto-update-channel": ?build_config.ReleaseChannel = null,
@@ -4302,6 +4327,41 @@ test "handle bom in config files" {
         try testing.expectEqual(
             2500,
             cfg.@"abnormal-command-exit-runtime",
+        );
+    }
+}
+
+test "window-close-tab-focus" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Default is right.
+    {
+        var cfg = try Config.default(alloc);
+        defer cfg.deinit();
+        try cfg.finalize();
+        try testing.expectEqual(
+            WindowCloseTabFocus.right,
+            cfg.@"window-close-tab-focus",
+        );
+    }
+
+    // Explicit left parses.
+    {
+        const data = "window-close-tab-focus = left\n";
+        var reader: std.Io.Reader = .fixed(data);
+        var cfg = try Config.default(alloc);
+        defer cfg.deinit();
+        try cfg.loadReader(
+            alloc,
+            &reader,
+            "/home/ghostty/.config/ghostty/config.ghostty",
+        );
+        try cfg.finalize();
+        try testing.expect(cfg._diagnostics.empty());
+        try testing.expectEqual(
+            WindowCloseTabFocus.left,
+            cfg.@"window-close-tab-focus",
         );
     }
 }
@@ -5134,7 +5194,7 @@ fn compatGtkTabsLocation(
     alloc: Allocator,
     key: []const u8,
     value: ?[]const u8,
-) bool {
+) cli.args.CompatibilityError!bool {
     _ = alloc;
     assert(std.mem.eql(u8, key, "gtk-tabs-location"));
 
@@ -5151,7 +5211,7 @@ fn compatGtkSingleInstance(
     alloc: Allocator,
     key: []const u8,
     value: ?[]const u8,
-) bool {
+) cli.args.CompatibilityError!bool {
     _ = alloc;
     assert(std.mem.eql(u8, key, "gtk-single-instance"));
 
@@ -5168,7 +5228,7 @@ fn compatCursorInvertFgBg(
     alloc: Allocator,
     key: []const u8,
     value_: ?[]const u8,
-) bool {
+) cli.args.CompatibilityError!bool {
     _ = alloc;
     assert(std.mem.eql(u8, key, "cursor-invert-fg-bg"));
 
@@ -5195,7 +5255,7 @@ fn compatSelectionInvertFgBg(
     alloc: Allocator,
     key: []const u8,
     value_: ?[]const u8,
-) bool {
+) cli.args.CompatibilityError!bool {
     _ = alloc;
     assert(std.mem.eql(u8, key, "selection-invert-fg-bg"));
 
@@ -5213,7 +5273,7 @@ fn compatBoldIsBright(
     alloc: Allocator,
     key: []const u8,
     value_: ?[]const u8,
-) bool {
+) cli.args.CompatibilityError!bool {
     _ = alloc;
     assert(std.mem.eql(u8, key, "bold-is-bright"));
 
@@ -5230,7 +5290,7 @@ fn compatMacOSDockDropBehavior(
     alloc: Allocator,
     key: []const u8,
     value: ?[]const u8,
-) bool {
+) cli.args.CompatibilityError!bool {
     _ = alloc;
     assert(std.mem.eql(u8, key, "macos-dock-drop-behavior"));
 
@@ -5247,7 +5307,7 @@ fn compatCopyOnSelect(
     alloc: Allocator,
     key: []const u8,
     value: ?[]const u8,
-) bool {
+) cli.args.CompatibilityError!bool {
     _ = alloc;
     assert(std.mem.eql(u8, key, "copy-on-select"));
 
@@ -9631,6 +9691,12 @@ pub const WindowNewTabPosition = enum {
     end,
 };
 
+/// See window-close-tab-focus
+pub const WindowCloseTabFocus = enum {
+    right,
+    left,
+};
+
 /// See macos-dock-drop-behavior
 pub const MacOSDockDropBehavior = enum {
     @"new-tab",
@@ -11417,6 +11483,21 @@ test "compatibility: scrollback-limit renamed to bytes" {
         std.math.maxInt(usize),
         cfg.@"scrollback-limit-bytes".value,
     );
+}
+
+test "compatibility: invalid scrollback-limit reports invalid value" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+
+    var it: TestIterator = .{ .data = &.{"--scrollback-limit=bogus"} };
+    try cfg.loadIter(alloc, &it);
+
+    const diagnostics = cfg._diagnostics.items();
+    try testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try testing.expectEqualStrings("scrollback-limit", diagnostics[0].key);
+    try testing.expect(std.mem.startsWith(u8, diagnostics[0].message, "invalid value"));
 }
 
 test "compatibility: copy-on-select true and false" {

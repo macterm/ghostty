@@ -1,4 +1,4 @@
-From 9d84a57235f37fa6e7c4c540d49e83f5c7b1cd6a Mon Sep 17 00:00:00 2001
+From 2e74c7decd07f2ae104ba71a7b8b0ab98b55505d Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
 Date: Fri, 6 Nov 2026 11:28:50 -0500
 Subject: [PATCH] apprt: raise an APC that no protocol recognizes as an action,
@@ -23,14 +23,14 @@ bytes and the cut flag, and frees the request after the action. The
 native apprts take the action as a no-op. The tag is appended last in
 both enums, so the existing values do not change.
 ---
- include/ghostty.h                       | 12 ++++++++++
- macos/Sources/Ghostty/Ghostty.App.swift |  4 ++++
- src/Surface.zig                         | 11 +++++++++
- src/apprt/action.zig                    | 42 +++++++++++++++++++++++++++++++++
- src/apprt/gtk/class/application.zig     |  3 +++
- src/apprt/surface.zig                   | 10 ++++++++
- src/termio/stream_handler.zig           | 22 +++++++++++++++--
- 7 files changed, 102 insertions(+), 2 deletions(-)
+ include/ghostty.h                       | 12 +++++++
+ macos/Sources/Ghostty/Ghostty.App.swift |  4 +++
+ src/Surface.zig                         | 11 +++++++
+ src/apprt/action.zig                    | 42 +++++++++++++++++++++++++
+ src/apprt/gtk/class/application.zig     |  3 ++
+ src/apprt/surface.zig                   | 11 +++++++
+ src/termio/stream_handler.zig           | 22 +++++++++++--
+ 7 files changed, 103 insertions(+), 2 deletions(-)
 
 diff --git a/include/ghostty.h b/include/ghostty.h
 index 9fe69cbbb..da573d97f 100644
@@ -85,7 +85,7 @@ index 69f0685a0..fc1a1012b 100644
                  closeAllWindows(app, target: target)
  
 diff --git a/src/Surface.zig b/src/Surface.zig
-index f8056541d..7215ffbfd 100644
+index ff39c4a6d..33a58f36e 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1134,6 +1134,17 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
@@ -107,10 +107,10 @@ index f8056541d..7215ffbfd 100644
              defer w.deinit();
  
 diff --git a/src/apprt/action.zig b/src/apprt/action.zig
-index b531ec4a5..69f7e88ce 100644
+index 40016a00f..fd432b34a 100644
 --- a/src/apprt/action.zig
 +++ b/src/apprt/action.zig
-@@ -376,6 +376,15 @@ pub const Action = union(Key) {
+@@ -377,6 +377,15 @@ pub const Action = union(Key) {
      /// geometry, matching `scrollbar`.
      output_activity: terminal.Scrollbar,
  
@@ -126,7 +126,7 @@ index b531ec4a5..69f7e88ce 100644
      /// Sync with: ghostty_action_tag_e
      pub const Key = enum(c_int) {
          quit,
-@@ -450,6 +459,7 @@ pub const Action = union(Key) {
+@@ -451,6 +460,7 @@ pub const Action = union(Key) {
          resize_window,
          set_window_theme,
          output_activity,
@@ -134,7 +134,7 @@ index b531ec4a5..69f7e88ce 100644
  
          test "ghostty.h Action.Key" {
              try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
-@@ -1057,6 +1067,38 @@ pub const CommandFinished = struct {
+@@ -1058,6 +1068,38 @@ pub const CommandFinished = struct {
      }
  };
  
@@ -174,10 +174,10 @@ index b531ec4a5..69f7e88ce 100644
      needle: [:0]const u8,
  
 diff --git a/src/apprt/gtk/class/application.zig b/src/apprt/gtk/class/application.zig
-index 902f790d9..70d8f10c2 100644
+index 534f39919..1bf561329 100644
 --- a/src/apprt/gtk/class/application.zig
 +++ b/src/apprt/gtk/class/application.zig
-@@ -783,6 +783,9 @@ pub const Application = extern struct {
+@@ -790,6 +790,9 @@ pub const Application = extern struct {
              // Reserved for embedders that consume activity heartbeats.
              .output_activity => {},
  
@@ -188,7 +188,7 @@ index 902f790d9..70d8f10c2 100644
  
              .set_title => Action.setTitle(target, value),
 diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
-index 16547e579..64faa1dfb 100644
+index df703ab4f..f44fcc34f 100644
 --- a/src/apprt/surface.zig
 +++ b/src/apprt/surface.zig
 @@ -134,6 +134,11 @@ pub const Message = union(enum) {
@@ -203,9 +203,14 @@ index 16547e579..64faa1dfb 100644
      /// The terminal encountered a bell character.
      ring_bell,
  
-@@ -169,6 +174,11 @@ pub const Message = union(enum) {
-     /// Renderer pushed a new frame, redraw this surface.
-     redraw,
+@@ -177,10 +182,16 @@ pub const Message = union(enum) {
+             .kitty_clipboard_write => |v| v.destroy(),
+             .clipboard_write => |v| v.req.deinit(),
+             .pwd_change => |v| v.deinit(),
++            .unknown_apc => |v| v.data.deinit(),
+             else => {},
+         }
+     }
  
 +    pub const UnknownApcReq = struct {
 +        data: WriteReq,
@@ -216,7 +221,7 @@ index 16547e579..64faa1dfb 100644
          csi_21_t,
  
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 0c2781e70..80a88b029 100644
+index ef317ca99..ecc60dfd5 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -16,6 +16,13 @@ const posix = std.posix;
@@ -233,7 +238,7 @@ index 0c2781e70..80a88b029 100644
  /// This is used as the handler for the terminal.Stream type. This is
  /// stateful and is expected to live for the entire lifetime of the terminal.
  /// It is NOT VALID to stop a stream handler, create a new one, and use that
-@@ -66,7 +73,7 @@ pub const StreamHandler = struct {
+@@ -65,7 +72,7 @@ pub const StreamHandler = struct {
      /// CSI or OSC, but it is a private escape sequence that is used
      /// to send commands to the terminal emulator. This is used by
      /// the kitty graphics protocol.
@@ -242,7 +247,7 @@ index 0c2781e70..80a88b029 100644
  
      /// The DCS handler maintains DCS state. DCS is like CSI or OSC,
      /// but requires more stateful parsing. This is used by functionality
-@@ -525,7 +532,7 @@ pub const StreamHandler = struct {
+@@ -528,7 +535,7 @@ pub const StreamHandler = struct {
  
          // log.warn("APC command: {}", .{result});
          switch (result) {
@@ -251,7 +256,7 @@ index 0c2781e70..80a88b029 100644
              .kitty => |*kitty_cmd| {
                  if (self.terminal.kittyGraphics(global.io(), self.alloc, kitty_cmd)) |resp| {
                      var buf: [1024]u8 = undefined;
-@@ -1844,6 +1851,17 @@ pub const StreamHandler = struct {
+@@ -1879,6 +1886,17 @@ pub const StreamHandler = struct {
          }
      }
  
@@ -269,3 +274,6 @@ index 0c2781e70..80a88b029 100644
      fn showDesktopNotification(
          self: *StreamHandler,
          title: []const u8,
+-- 
+2.54.0 (Apple Git-157)
+
