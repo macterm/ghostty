@@ -2097,8 +2097,7 @@ keybind: Keybinds = .{},
 /// to pick a reasonable value. If you pick an unreasonable value, a warning
 /// will appear in the logs.
 ///
-/// Changing this configuration at runtime will only affect new terminals, i.e.
-/// new windows, tabs, etc.
+/// Changing this configuration at runtime also changes open terminals.
 ///
 /// To set a different left and right padding, specify two numerical values
 /// separated by a comma. For example, `window-padding-x = 2,4` will set the
@@ -2116,8 +2115,7 @@ keybind: Keybinds = .{},
 /// to pick a reasonable value. If you pick an unreasonable value, a warning
 /// will appear in the logs.
 ///
-/// Changing this configuration at runtime will only affect new terminals,
-/// i.e. new windows, tabs, etc.
+/// Changing this configuration at runtime also changes open terminals.
 ///
 /// To set a different top and bottom padding, specify two numerical values
 /// separated by a comma. For example, `window-padding-y = 2,4` will set the
