@@ -1553,6 +1553,12 @@ fn searchCallback_(
     event: terminal.search.Thread.Event,
 ) !void {
     // NOTE: This runs on the search thread.
+    //
+    // The surface closes by joining this thread on the app thread, so a push
+    // to the surface mailbox, which the app thread drains, gives up then
+    // (renderer.State.closing). A push to the renderer mailbox can wait
+    // forever: the renderer thread is joined after this one, so it still
+    // drains its mailbox.
 
     switch (event) {
         .viewport_matches => |matches_unowned| {
@@ -1594,7 +1600,7 @@ fn searchCallback_(
                 // Send the selected index to the surface mailbox
                 _ = self.surfaceMailbox().push(
                     .{ .search_selected = sel.idx },
-                    .forever,
+                    .{ .abort = &self.renderer_state.closing },
                 );
             } else {
                 // Reset our selected match
@@ -1607,7 +1613,7 @@ fn searchCallback_(
                 // Reset the selected index
                 _ = self.surfaceMailbox().push(
                     .{ .search_selected = null },
-                    .forever,
+                    .{ .abort = &self.renderer_state.closing },
                 );
             }
 
@@ -1617,7 +1623,7 @@ fn searchCallback_(
         .total_matches => |total| {
             _ = self.surfaceMailbox().push(
                 .{ .search_total = total },
-                .forever,
+                .{ .abort = &self.renderer_state.closing },
             );
         },
 
@@ -1641,11 +1647,11 @@ fn searchCallback_(
             // Reset search totals in the surface
             _ = self.surfaceMailbox().push(
                 .{ .search_total = null },
-                .forever,
+                .{ .abort = &self.renderer_state.closing },
             );
             _ = self.surfaceMailbox().push(
                 .{ .search_selected = null },
-                .forever,
+                .{ .abort = &self.renderer_state.closing },
             );
         },
 

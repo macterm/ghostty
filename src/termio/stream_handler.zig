@@ -198,7 +198,12 @@ pub const StreamHandler = struct {
                 .{err},
             );
         };
-        _ = self.renderer_mailbox.push(msg, .{ .forever = {} });
+        // Not forever: the renderer thread is joined before the thread
+        // this runs on, so a full queue then never drains
+        // (renderer.State.closing).
+        if (self.renderer_mailbox.push(msg, .{
+            .abort = &self.renderer_state.closing,
+        }) == 0) msg.deinit();
     }
 
     pub fn vt(
@@ -2212,4 +2217,40 @@ test "tmux active_window notification is handled" {
     try handler.dcsCommand(&pane);
     try testing.expect(!handler.termio_messaged);
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+test "abort push: a renderer message gives up when the surface closes" {
+    const testing = std.testing;
+
+    const mailbox = try renderer.Thread.Mailbox.create(testing.allocator);
+    defer mailbox.destroy(testing.allocator);
+    while (mailbox.push(global.io(), .reset_cursor_blink, .instant) > 0) {}
+
+    var mutex: std.Io.Mutex = .init;
+    var renderer_state: renderer.State = .{
+        .mutex = &mutex,
+        .terminal = undefined,
+    };
+    var handler: StreamHandler = undefined;
+    handler.renderer_state = &renderer_state;
+    handler.renderer_mailbox = mailbox;
+    handler.renderer_wakeup = try .init();
+    defer handler.renderer_wakeup.deinit();
+
+    // Nothing drains the mailbox, as after the join of the renderer thread.
+    const Producer = struct {
+        fn run(h: *StreamHandler) void {
+            h.renderer_state.mutex.lockUncancelable(global.io());
+            defer h.renderer_state.mutex.unlock(global.io());
+            h.rendererMessageWriter(.{ .visible = true });
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, Producer.run, .{&handler});
+    renderer_state.closing.store(true, .release);
+    thr.join();
+
+    // The message is dropped.
+    while (mailbox.pop(global.io())) |msg| {
+        try testing.expect(msg == .reset_cursor_blink);
+    }
 }

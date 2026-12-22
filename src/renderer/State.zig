@@ -48,7 +48,9 @@ zoom: renderer.Zoom = .identity,
 /// the termio queue on the very thread that joins the read thread, and
 /// the app thread drains its mailbox only between ticks, not while it
 /// waits in `Surface.deinit` — so the join it holds up never completes
-/// either (thdxg/macterm#464). Read without the mutex.
+/// either (thdxg/macterm#464). The search thread, the renderer thread and
+/// the GPU's frame completion handler push to the surface mailbox the same
+/// way: the app thread waits for them too. Read without the mutex.
 closing: std.atomic.Value(bool) = .init(false),
 
 /// The number of threads currently waiting to acquire `mutex` via
