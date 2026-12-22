@@ -42,8 +42,8 @@ flag before it frees its inspector, because that pushes to the renderer
 mailbox. A message dropped this way was for a surface being torn down; the
 fast `.instant` path and the normal blocking behavior are unchanged.
 
-These pushes keep `.forever`, because their consumer does not stop while
-the push waits in a teardown:
+These pushes keep `.forever`, because no teardown can stop their consumer while
+they wait:
 
 - The app thread's pushes to the renderer and search mailboxes (Surface.zig,
   embedded.zig). The app thread is the thread that runs the teardown, so it
@@ -53,6 +53,8 @@ the push waits in a teardown:
   joined before the renderer thread is told to stop.
 - The CoreText shaper's push to its CFRelease thread. The shaper owns that
   thread and stops it only in its own deinit.
+- StreamHandler.rendererMessageWriter. Nothing calls it, and it does not
+  compile (its pushes have no `io`), so it never runs.
 
 This covers the teardown of a surface only. The end of a search with the
 surface open joins the search thread too, and does not set the flag.
@@ -71,8 +73,8 @@ stack, and completes with this patch.
  src/termio/Exec.zig               | 13 +++++---
  src/termio/Termio.zig             | 10 ++++--
  src/termio/mailbox.zig            |  8 ++++-
- src/termio/stream_handler.zig     | 57 +++++++++++++++++++++++++++++++--
- 10 files changed, 192 insertions(+), 20 deletions(-)
+ src/termio/stream_handler.zig     | 14 ++++++--
+ 10 files changed, 150 insertions(+), 19 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
 index 612ffc46c..c007f7b4d 100644
@@ -414,7 +416,7 @@ index 93a69f5dd..d589996b1 100644
          }
      }
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 0990690bd..6bb07c376 100644
+index 0990690bd..cc5a007df 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -143,12 +143,22 @@ pub const StreamHandler = struct {
@@ -442,60 +444,6 @@ index 0990690bd..6bb07c376 100644
          self.termio_messaged = true;
      }
  
-@@ -181,7 +191,12 @@ pub const StreamHandler = struct {
-                 .{err},
-             );
-         };
--        _ = self.renderer_mailbox.push(msg, .{ .forever = {} });
-+        // Not forever: the renderer thread is joined before the thread
-+        // this runs on, so a full queue then never drains
-+        // (renderer.State.closing).
-+        if (self.renderer_mailbox.push(msg, .{
-+            .abort = &self.renderer_state.closing,
-+        }) == 0) msg.deinit();
-     }
- 
-     pub fn vt(
-@@ -2185,3 +2200,39 @@ test "tmux active_window notification is handled" {
-     try testing.expect(!handler.termio_messaged);
-     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
- }
-+
-+test "abort push: a renderer message gives up when the surface closes" {
-+    const testing = std.testing;
-+
-+    const mailbox = try renderer.Thread.Mailbox.create(testing.allocator);
-+    defer mailbox.destroy(testing.allocator);
-+    while (mailbox.push(global.io(), .reset_cursor_blink, .instant) > 0) {}
-+
-+    var mutex: std.Io.Mutex = .init;
-+    var renderer_state: renderer.State = .{
-+        .mutex = &mutex,
-+        .terminal = undefined,
-+    };
-+    var handler: StreamHandler = undefined;
-+    handler.renderer_state = &renderer_state;
-+    handler.renderer_mailbox = mailbox;
-+    handler.renderer_wakeup = try .init();
-+    defer handler.renderer_wakeup.deinit();
-+
-+    // Nothing drains the mailbox, as after the join of the renderer thread.
-+    const Producer = struct {
-+        fn run(h: *StreamHandler) void {
-+            h.renderer_state.mutex.lockUncancelable(global.io());
-+            defer h.renderer_state.mutex.unlock(global.io());
-+            h.rendererMessageWriter(.{ .visible = true });
-+        }
-+    };
-+    const thr = try std.Thread.spawn(.{}, Producer.run, .{&handler});
-+    renderer_state.closing.store(true, .release);
-+    thr.join();
-+
-+    // The message is dropped.
-+    while (mailbox.pop(global.io())) |msg| {
-+        try testing.expect(msg == .reset_cursor_blink);
-+    }
-+}
 -- 
 2.54.0 (Apple Git-157)
 
