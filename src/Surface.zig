@@ -187,6 +187,9 @@ command_text: ?[:0]const u8 = null,
 /// Search state
 search: ?Search = null,
 
+/// The generation of the last search that started (Search.generation).
+search_generation: u32 = 0,
+
 /// Used to rate limit BEL handling.
 last_bell_time: ?std.Io.Timestamp = null,
 
@@ -214,7 +217,19 @@ const Search = struct {
     state: terminal.search.Thread,
     thread: std.Thread,
 
+    /// Tells the counts that this search sends from the counts of an
+    /// earlier search (apprt.surface.Message.SearchCount).
+    generation: u32,
+
+    /// Set before the join below. The search thread's pushes to the
+    /// surface mailbox give up then, because the app thread that drains
+    /// that mailbox waits in the join. This is true at the end of a
+    /// search with the surface open as well as at a surface close.
+    stopping: std.atomic.Value(bool) = .init(false),
+
     pub fn deinit(self: *Search) void {
+        self.stopping.store(true, .release);
+
         // Notify the thread to stop
         self.state.stop.notify() catch |err| log.err(
             "error notifying search thread to stop, may stall err={}",
@@ -1292,21 +1307,73 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         },
 
         .search_total => |v| {
+            if (!self.isCurrentSearch(v.generation)) return;
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
                 .search_total,
-                .{ .total = v },
+                .{ .total = v.value },
             );
         },
 
         .search_selected => |v| {
+            if (!self.isCurrentSearch(v.generation)) return;
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
                 .search_selected,
-                .{ .selected = v },
+                .{ .selected = v.value },
             );
         },
     }
+}
+
+/// True if a count of the given search generation is for the search that
+/// runs now. A count of a search that ended can still be in the mailbox
+/// (see endSearch).
+fn isCurrentSearch(self: *const Surface, generation: u32) bool {
+    const s = if (self.search) |*s| s else return false;
+    return s.generation == generation;
+}
+
+/// Stop the search thread, then reset the search state of the renderer and
+/// the counts in the apprt. Call this on the app thread with the surface
+/// open.
+///
+/// The search thread sends no reset of its own: its pushes give up during
+/// the join (Search.stopping), and a dropped reset would leave an old
+/// highlight or count. The resets here come after all that the search
+/// thread pushed. A count that is still in the surface mailbox is dropped
+/// when it arrives (isCurrentSearch).
+fn endSearch(self: *Surface) void {
+    const s: *Search = if (self.search) |*s| s else return;
+    s.deinit();
+    self.search = null;
+
+    _ = self.renderer_thread.mailbox.push(
+        global.io(),
+        .{ .search_selected_match = null },
+        .forever,
+    );
+    _ = self.renderer_thread.mailbox.push(
+        global.io(),
+        .{ .search_viewport_matches = .{
+            .arena = .init(self.alloc),
+            .matches = &.{},
+        } },
+        .forever,
+    );
+    self.renderer_thread.wakeup.notify() catch |err|
+        log.warn("error notifying the renderer of the search end err={}", .{err});
+
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .search_total,
+        .{ .total = null },
+    ) catch |err| log.warn("apprt failed to clear the search total err={}", .{err});
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .search_selected,
+        .{ .selected = null },
+    ) catch |err| log.warn("apprt failed to clear the search selection err={}", .{err});
 }
 
 fn selectionScrollTick(self: *Surface) !void {
@@ -1570,12 +1637,15 @@ fn searchCallback_(
 ) !void {
     // NOTE: This runs on the search thread.
     //
-    // The surface closes by joining this thread on the app thread, so a push
-    // to the surface mailbox, which the app thread drains, gives up then
-    // (renderer.State.closing). A push to the renderer mailbox can wait
-    // forever: the renderer thread is joined after this one, so it still
-    // drains its mailbox. The end of a search with the surface open joins
-    // this thread too, and the flag is not set then.
+    // The app thread joins this thread at the end of a search and at a
+    // surface close. Every push here gives up then (Search.stopping): the
+    // surface mailbox is drained by the app thread, and the renderer thread
+    // can itself wait on a full surface mailbox. Surface.endSearch resets
+    // the renderer and the counts after the join.
+    //
+    // The search fields read here are set before this thread starts and
+    // stay until after the join.
+    const search: *const Search = &self.search.?;
 
     switch (event) {
         .viewport_matches => |matches_unowned| {
@@ -1586,14 +1656,17 @@ fn searchCallback_(
             const matches = try alloc.dupe(terminal.highlight.Flattened, matches_unowned);
             for (matches) |*m| m.* = try m.clone(alloc);
 
-            _ = self.renderer_thread.mailbox.push(
+            if (self.renderer_thread.mailbox.push(
                 global.io(),
                 .{ .search_viewport_matches = .{
                     .arena = arena,
                     .matches = matches,
                 } },
-                .forever,
-            );
+                .{ .abort = &search.stopping },
+            ) == 0) {
+                arena.deinit();
+                return;
+            }
             try self.renderer_thread.wakeup.notify();
         },
 
@@ -1605,32 +1678,38 @@ fn searchCallback_(
                 const alloc = arena.allocator();
                 const match = try sel.highlight.clone(alloc);
 
-                _ = self.renderer_thread.mailbox.push(
+                if (self.renderer_thread.mailbox.push(
                     global.io(),
                     .{ .search_selected_match = .{
                         .arena = arena,
                         .match = match,
                     } },
-                    .forever,
-                );
+                    .{ .abort = &search.stopping },
+                ) == 0) arena.deinit();
 
                 // Send the selected index to the surface mailbox
                 _ = self.surfaceMailbox().push(
-                    .{ .search_selected = sel.idx },
-                    .{ .abort = &self.renderer_state.closing },
+                    .{ .search_selected = .{
+                        .generation = search.generation,
+                        .value = sel.idx,
+                    } },
+                    .{ .abort = &search.stopping },
                 );
             } else {
                 // Reset our selected match
                 _ = self.renderer_thread.mailbox.push(
                     global.io(),
                     .{ .search_selected_match = null },
-                    .forever,
+                    .{ .abort = &search.stopping },
                 );
 
                 // Reset the selected index
                 _ = self.surfaceMailbox().push(
-                    .{ .search_selected = null },
-                    .{ .abort = &self.renderer_state.closing },
+                    .{ .search_selected = .{
+                        .generation = search.generation,
+                        .value = null,
+                    } },
+                    .{ .abort = &search.stopping },
                 );
             }
 
@@ -1639,38 +1718,18 @@ fn searchCallback_(
 
         .total_matches => |total| {
             _ = self.surfaceMailbox().push(
-                .{ .search_total = total },
-                .{ .abort = &self.renderer_state.closing },
-            );
-        },
-
-        // When we quit, tell our renderer to reset any search state.
-        .quit => {
-            _ = self.renderer_thread.mailbox.push(
-                global.io(),
-                .{ .search_selected_match = null },
-                .forever,
-            );
-            _ = self.renderer_thread.mailbox.push(
-                global.io(),
-                .{ .search_viewport_matches = .{
-                    .arena = .init(self.alloc),
-                    .matches = &.{},
+                .{ .search_total = .{
+                    .generation = search.generation,
+                    .value = total,
                 } },
-                .forever,
-            );
-            try self.renderer_thread.wakeup.notify();
-
-            // Reset search totals in the surface
-            _ = self.surfaceMailbox().push(
-                .{ .search_total = null },
-                .{ .abort = &self.renderer_state.closing },
-            );
-            _ = self.surfaceMailbox().push(
-                .{ .search_selected = null },
-                .{ .abort = &self.renderer_state.closing },
+                .{ .abort = &search.stopping },
             );
         },
+
+        // Surface.endSearch resets the renderer and the counts after the
+        // join. A reset from here could be dropped (Search.stopping is
+        // already set when this thread quits) and leave old state.
+        .quit => {},
 
         // Unhandled, so far.
         .complete => {},
@@ -5573,10 +5632,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             // that GUIs can clean up stale stuff.
             const performed = self.search != null;
 
-            if (self.search) |*s| {
-                s.deinit();
-                self.search = null;
-            }
+            self.endSearch();
 
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
@@ -5603,6 +5659,10 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                         .event_userdata = self,
                     }),
                     .thread = undefined,
+                    .generation = gen: {
+                        self.search_generation +%= 1;
+                        break :gen self.search_generation;
+                    },
                 };
                 const s: *Search = &self.search.?;
                 errdefer s.state.deinit();
@@ -5619,8 +5679,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             // Zero-length text means stop searching.
             if (text.len == 0) {
-                s.deinit();
-                self.search = null;
+                self.endSearch();
                 break :search;
             }
 
