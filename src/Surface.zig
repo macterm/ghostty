@@ -5366,7 +5366,10 @@ fn mouseReportPos(self: *Surface, pos: apprt.CursorPos) input.mouse_encode.Event
 ///
 /// Precondition: the render_state mutex must be held.
 fn scrollToBottom(self: *Surface) !void {
-    if (self.io.terminal.screens.active.viewportIsBottom()) return;
+    // Smooth scrolling can draw the bottom with a sub-row offset. The move
+    // below drops it (Screen.scroll), so skip the move only with no offset.
+    const screen = self.io.terminal.screens.active;
+    if (screen.viewportIsBottom() and screen.viewport_pixel_offset == 0) return;
     self.io.terminal.scrollViewport(.{ .bottom = {} });
     try self.queueRender();
 }

@@ -1,5 +1,5 @@
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 62df28ca7..fca29432f 100644
+index 62df28ca7..612ffc46c 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -325,6 +325,7 @@ const DerivedConfig = struct {
@@ -204,7 +204,7 @@ index 62df28ca7..fca29432f 100644
              if (comptime std.debug.runtime_safety) unreachable;
              return;
          };
-@@ -4973,13 +4964,135 @@ pub fn colorSchemeCallback(self: *Surface, scheme: apprt.ColorScheme) !void {
+@@ -4973,18 +4964,143 @@ pub fn colorSchemeCallback(self: *Surface, scheme: apprt.ColorScheme) !void {
      self.queueIo(.{ .color_scheme_report = .{ .force = false } }, .unlocked);
  }
  
@@ -342,6 +342,15 @@ index 62df28ca7..fca29432f 100644
  /// Scroll to the bottom of the viewport.
  ///
  /// Precondition: the render_state mutex must be held.
+ fn scrollToBottom(self: *Surface) !void {
+-    if (self.io.terminal.screens.active.viewportIsBottom()) return;
++    // Smooth scrolling can draw the bottom with a sub-row offset. The move
++    // below drops it (Screen.scroll), so skip the move only with no offset.
++    const screen = self.io.terminal.screens.active;
++    if (screen.viewportIsBottom() and screen.viewport_pixel_offset == 0) return;
+     self.io.terminal.scrollViewport(.{ .bottom = {} });
+     try self.queueRender();
+ }
 diff --git a/src/config/Config.zig b/src/config/Config.zig
 index e2cf4e073..e8b94569a 100644
 --- a/src/config/Config.zig
