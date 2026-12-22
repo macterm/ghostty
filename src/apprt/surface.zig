@@ -166,10 +166,10 @@ pub const Message = union(enum) {
     output_activity: terminal.Scrollbar,
 
     /// Search progress update
-    search_total: ?usize,
+    search_total: SearchCount,
 
     /// Selected search index change
-    search_selected: ?usize,
+    search_selected: SearchCount,
 
     /// Renderer pushed a new frame, redraw this surface.
     redraw,
@@ -212,6 +212,16 @@ pub const Message = union(enum) {
 
             .none => void,
         };
+    };
+
+    /// A count from a search thread. The surface ends a search by joining
+    /// its thread and then clears the counts itself, so a count can still
+    /// be in the mailbox after the search it belongs to has ended. The
+    /// surface drops a count whose search is not the current one.
+    pub const SearchCount = struct {
+        /// The search that sent the count (Surface.Search.generation).
+        generation: u32,
+        value: ?usize,
     };
 };
 
