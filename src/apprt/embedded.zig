@@ -846,10 +846,9 @@ pub const Surface = struct {
     }
 
     pub fn deinit(self: *Surface) void {
-        // Shutting down the inspector waits for room in the renderer
-        // mailbox. The renderer drains it only if its own pushes to the app
-        // mailbox give up now, not first in the core surface's deinit
-        // (renderer.State.closing).
+        // The inspector's push below waits for the renderer thread, and
+        // that thread can wait on a full app mailbox. Set the flag first, so
+        // that its pushes give up (renderer.State.closing).
         self.core_surface.renderer_state.closing.store(true, .release);
 
         // Shut down our inspector

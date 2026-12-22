@@ -1558,7 +1558,8 @@ fn searchCallback_(
     // to the surface mailbox, which the app thread drains, gives up then
     // (renderer.State.closing). A push to the renderer mailbox can wait
     // forever: the renderer thread is joined after this one, so it still
-    // drains its mailbox.
+    // drains its mailbox. The end of a search with the surface open joins
+    // this thread too, and the flag is not set then.
 
     switch (event) {
         .viewport_matches => |matches_unowned| {
