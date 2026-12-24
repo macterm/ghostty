@@ -1,6 +1,6 @@
-From 18212d4a764862737881ffe2d8230e7c2e58ef98 Mon Sep 17 00:00:00 2001
+From 8d68650b22c622544fa9d34f0b37b4564ad4a23f Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
-Date: Fri, 25 Dec 2026 02:44:22 +0900
+Date: Fri, 25 Dec 2026 03:01:27 +0900
 Subject: [PATCH] renderer: clip the picture of a screen smaller than its
  padding
 
@@ -54,7 +54,7 @@ index 66a7308ff..8f98d31a3 100644
                  @floatFromInt(blank.top),
                  @floatFromInt(blank.right),
 diff --git a/src/renderer/size.zig b/src/renderer/size.zig
-index 6cf05f58a..2dd0616e7 100644
+index 6cf05f58a..edbfd7630 100644
 --- a/src/renderer/size.zig
 +++ b/src/renderer/size.zig
 @@ -1,5 +1,6 @@
@@ -91,7 +91,7 @@ index 6cf05f58a..2dd0616e7 100644
 +test "window padding: the projection never scales the picture" {
 +    const testing = std.testing;
 +
-+    const padding: Padding = .{ .top = 80, .bottom = 70, .left = 80, .right = 60 };
++    const padding: Padding = .{ .top = 50, .bottom = 90, .left = 80, .right = 60 };
 +    const screens: []const ScreenSize = &.{
 +        // Room for the padding.
 +        .{ .width = 600, .height = 500 },
@@ -119,7 +119,7 @@ index 6cf05f58a..2dd0616e7 100644
 +            const x = (clip_x + 1) / 2 * width;
 +            const y = (1 - clip_y) / 2 * height;
 +            try testing.expectApproxEqAbs(80 + point[0], x, 0.01);
-+            try testing.expectApproxEqAbs(80 + point[1], y, 0.01);
++            try testing.expectApproxEqAbs(50 + point[1], y, 0.01);
 +        }
 +    }
 +}

@@ -380,7 +380,7 @@ test "Size.balancePadding true shifts excess top to bottom" {
 test "window padding: the projection never scales the picture" {
     const testing = std.testing;
 
-    const padding: Padding = .{ .top = 80, .bottom = 70, .left = 80, .right = 60 };
+    const padding: Padding = .{ .top = 50, .bottom = 90, .left = 80, .right = 60 };
     const screens: []const ScreenSize = &.{
         // Room for the padding.
         .{ .width = 600, .height = 500 },
@@ -408,7 +408,7 @@ test "window padding: the projection never scales the picture" {
             const x = (clip_x + 1) / 2 * width;
             const y = (1 - clip_y) / 2 * height;
             try testing.expectApproxEqAbs(80 + point[0], x, 0.01);
-            try testing.expectApproxEqAbs(80 + point[1], y, 0.01);
+            try testing.expectApproxEqAbs(50 + point[1], y, 0.01);
         }
     }
 }

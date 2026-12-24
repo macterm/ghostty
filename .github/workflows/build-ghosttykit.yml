@@ -94,7 +94,8 @@ jobs:
       # noted", "RenderState Shift", "RenderState smooth scroll offset",
       # "RenderState geometry pad", "RenderState resolveShift" and
       # "RenderState RegionShifts" cover patch 0005 (smooth scroll).
-      # "window padding:" covers patches 0037 and 0035 (a config update gives an open
+      # "window padding:" covers patch 0037 (a large padding does not scale the
+      # picture) and patch 0035 (a config update gives an open
       # surface its new padding).
       #
       # The seed is set here so that the next step can use it again.
