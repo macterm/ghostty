@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const math = @import("../math.zig");
 const terminal_size = @import("../terminal/size.zig");
 
 const log = std.log.scoped(.renderer_size);
@@ -41,6 +42,19 @@ pub const Size = struct {
     /// padding.
     pub fn terminal(self: Size) ScreenSize {
         return self.screen.subPadding(self.padding);
+    }
+
+    /// The projection that draws terminal space (see Coordinate) on a target
+    /// with the size of the screen. One unit is always one pixel, so a screen
+    /// that is smaller than its padding clips the terminal. Do not make this
+    /// from terminal(): that size stops at zero, and the picture is then
+    /// scaled.
+    pub fn projection(self: Size) math.Mat {
+        const left: f32 = @floatFromInt(self.padding.left);
+        const top: f32 = @floatFromInt(self.padding.top);
+        const width: f32 = @floatFromInt(self.screen.width);
+        const height: f32 = @floatFromInt(self.screen.height);
+        return math.ortho2d(-left, width - left, height - top, -top);
     }
 
     /// Set the padding to be balanced around the grid. The balanced
@@ -361,6 +375,42 @@ test "Size.balancePadding true shifts excess top to bottom" {
     try testing.expect(size.padding.top < size.padding.bottom);
     try testing.expectEqual(@as(u32, 10), size.padding.top);
     try testing.expectEqual(@as(u32, 20), size.padding.bottom);
+}
+
+test "window padding: the projection never scales the picture" {
+    const testing = std.testing;
+
+    const padding: Padding = .{ .top = 80, .bottom = 70, .left = 80, .right = 60 };
+    const screens: []const ScreenSize = &.{
+        // Room for the padding.
+        .{ .width = 600, .height = 500 },
+        // Narrower than the padding, then lower.
+        .{ .width = 120, .height = 500 },
+        .{ .width = 600, .height = 120 },
+        // Smaller than the left and the top padding.
+        .{ .width = 40, .height = 30 },
+    };
+    const points: []const [2]f32 = &.{ .{ 0, 0 }, .{ 19, 42 } };
+
+    for (screens) |screen| {
+        const size: Size = .{
+            .screen = screen,
+            .cell = .{ .width = 19, .height = 42 },
+            .padding = padding,
+        };
+        const m = size.projection();
+        const width: f32 = @floatFromInt(screen.width);
+        const height: f32 = @floatFromInt(screen.height);
+        for (points) |point| {
+            // The clip space is -1 to 1, with y up.
+            const clip_x = m[0][0] * point[0] + m[3][0];
+            const clip_y = m[1][1] * point[1] + m[3][1];
+            const x = (clip_x + 1) / 2 * width;
+            const y = (1 - clip_y) / 2 * height;
+            try testing.expectApproxEqAbs(80 + point[0], x, 0.01);
+            try testing.expectApproxEqAbs(80 + point[1], y, 0.01);
+        }
+    }
 }
 
 test "Padding balanced on zero" {
