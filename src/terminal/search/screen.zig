@@ -180,8 +180,9 @@ pub const ScreenSearch = struct {
             var it = self.node;
             while (it) |node| : (it = node.prev) {
                 if (node != target) continue;
+                if (node.serial != serial) return false;
                 self.node = node;
-                return node.serial == serial;
+                return true;
             }
 
             return self.pages.nodeIsValid(target, serial);
@@ -2269,6 +2270,39 @@ fn expectPrunedForTest(
     }
     try testing.expectEqual(i, search.history_results.items.len);
     try expectHistoryRunsForTest(search);
+}
+
+test "search history run append frees all on allocation failure" {
+    const S = struct {
+        fn run(alloc: Allocator) !void {
+            var results: std.ArrayList(FlattenedHighlight) = .empty;
+            defer results.deinit(alloc);
+            var runs: std.ArrayList(ScreenSearch.HistoryRun) = .empty;
+            defer runs.deinit(alloc);
+            defer for (runs.items) |*r| r.deinit(alloc);
+
+            // The nodes are only compared. The needle covers two pages in
+            // the middle, so this makes three runs.
+            var nodes: [2]PageList.List.Node = undefined;
+            for ([_][]const usize{ &.{1}, &.{1}, &.{ 0, 1 }, &.{0} }) |idxs| {
+                var hl: FlattenedHighlight = .empty;
+                defer hl.deinit(testing.allocator);
+                for (idxs) |i| try hl.chunks.append(testing.allocator, .{
+                    .node = &nodes[i],
+                    .serial = i,
+                    .start = 0,
+                    .end = 1,
+                });
+
+                const len = results.items.len;
+                errdefer std.debug.assert(results.items.len == len);
+                try ScreenSearch.HistoryRun.append(alloc, &results, &runs, &hl);
+            }
+            try testing.expectEqual(4, results.items.len);
+            try testing.expectEqual(3, runs.items.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{});
 }
 
 test "search prune many history results" {

@@ -1,6 +1,6 @@
-From 577878109d497b36c629374b387cd2bed37de733 Mon Sep 17 00:00:00 2001
+From 9413fa20c88237b5314d17e9d796c041e20a6ae3 Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
-Date: Fri, 25 Dec 2026 00:12:40 +0900
+Date: Fri, 25 Dec 2026 00:23:42 +0900
 Subject: [PATCH] search: prune the history results per page, so that a search
  with many matches does not hold the terminal lock
 
@@ -16,11 +16,11 @@ owns the memory of its results, so the end of a search frees a few blocks per
 page and not one per match. New history moves the list in place, where
 reloadActive copied the whole list before.
 ---
- src/terminal/search/screen.zig | 427 ++++++++++++++++++++++++++-------
- 1 file changed, 344 insertions(+), 83 deletions(-)
+ src/terminal/search/screen.zig | 461 +++++++++++++++++++++++++++------
+ 1 file changed, 378 insertions(+), 83 deletions(-)
 
 diff --git a/src/terminal/search/screen.zig b/src/terminal/search/screen.zig
-index 308a388e6..6707ab64d 100644
+index 308a388e6..ce0a8068d 100644
 --- a/src/terminal/search/screen.zig
 +++ b/src/terminal/search/screen.zig
 @@ -60,7 +60,11 @@ pub const ScreenSearch = struct {
@@ -35,7 +35,7 @@ index 308a388e6..6707ab64d 100644
      active_results: std.ArrayList(FlattenedHighlight),
  
      /// The dimensions of the screen. When this changes we need to
-@@ -80,6 +84,110 @@ pub const ScreenSearch = struct {
+@@ -80,6 +84,111 @@ pub const ScreenSearch = struct {
          }
      };
  
@@ -135,8 +135,9 @@ index 308a388e6..6707ab64d 100644
 +            var it = self.node;
 +            while (it) |node| : (it = node.prev) {
 +                if (node != target) continue;
++                if (node.serial != serial) return false;
 +                self.node = node;
-+                return node.serial == serial;
++                return true;
 +            }
 +
 +            return self.pages.nodeIsValid(target, serial);
@@ -146,7 +147,7 @@ index 308a388e6..6707ab64d 100644
      /// History search state.
      const HistorySearch = struct {
          /// The actual searcher state.
-@@ -149,6 +257,7 @@ pub const ScreenSearch = struct {
+@@ -149,6 +258,7 @@ pub const ScreenSearch = struct {
              .state = .active,
              .active_results = .empty,
              .history_results = .empty,
@@ -154,7 +155,7 @@ index 308a388e6..6707ab64d 100644
          };
          errdefer result.deinit();
  
-@@ -184,8 +293,17 @@ pub const ScreenSearch = struct {
+@@ -184,8 +294,17 @@ pub const ScreenSearch = struct {
          }
          for (self.active_results.items) |*hl| hl.deinit(alloc);
          self.active_results.deinit(alloc);
@@ -173,7 +174,7 @@ index 308a388e6..6707ab64d 100644
      }
  
      fn allocator(self: *ScreenSearch) Allocator {
-@@ -355,20 +473,6 @@ pub const ScreenSearch = struct {
+@@ -355,20 +474,6 @@ pub const ScreenSearch = struct {
          }
      }
  
@@ -194,7 +195,7 @@ index 308a388e6..6707ab64d 100644
      /// Clear a selected history match if its flattened page coordinates are
      /// stale. reloadActive only inspects the selected history result, so this
      /// avoids validating every cached result on each active-area refresh.
-@@ -378,65 +482,73 @@ pub const ScreenSearch = struct {
+@@ -378,65 +483,73 @@ pub const ScreenSearch = struct {
          if (m.idx < active_len) return;
  
          const history_idx = m.idx - active_len;
@@ -312,7 +313,7 @@ index 308a388e6..6707ab64d 100644
          }
      }
  
-@@ -475,9 +587,12 @@ pub const ScreenSearch = struct {
+@@ -475,9 +588,12 @@ pub const ScreenSearch = struct {
              if (hl.chunks.items(.node)[0] == history.start_pin.node) continue;
  
              // Same note as tickActive for error handling.
@@ -328,7 +329,7 @@ index 308a388e6..6707ab64d 100644
  
              // Since history only appends to our results in reverse order,
              // we don't need to update any selected match state. The index
-@@ -545,8 +660,7 @@ pub const ScreenSearch = struct {
+@@ -545,8 +661,7 @@ pub const ScreenSearch = struct {
                  if (h.start_pin.garbage) {
                      h.deinit(self.screen);
                      self.history = null;
@@ -338,7 +339,7 @@ index 308a388e6..6707ab64d 100644
                      break :state null;
                  }
  
-@@ -601,21 +715,15 @@ pub const ScreenSearch = struct {
+@@ -601,21 +716,15 @@ pub const ScreenSearch = struct {
              }
              assert(history.start_pin.node == history_node);
  
@@ -366,7 +367,7 @@ index 308a388e6..6707ab64d 100644
              }
  
              // If we have no matches then there is nothing to change
-@@ -626,13 +734,17 @@ pub const ScreenSearch = struct {
+@@ -626,13 +735,17 @@ pub const ScreenSearch = struct {
              // our selection if we have one.
              const added_len = results.items.len;
  
@@ -389,7 +390,7 @@ index 308a388e6..6707ab64d 100644
  
              // If our prior selection was in the history area, update
              // the offset.
-@@ -653,8 +765,7 @@ pub const ScreenSearch = struct {
+@@ -653,8 +766,7 @@ pub const ScreenSearch = struct {
              if (self.history) |*h| {
                  h.deinit(self.screen);
                  self.history = null;
@@ -399,7 +400,7 @@ index 308a388e6..6707ab64d 100644
              }
  
              // If we have a selection in the history area, we need to
-@@ -2124,3 +2235,153 @@ test "feed after complete discovers prepended history pages" {
+@@ -2124,3 +2236,186 @@ test "feed after complete discovers prepended history pages" {
      try testing.expect(search.state.isComplete());
      try testing.expectEqual(5, search.matchesLen());
  }
@@ -437,6 +438,39 @@ index 308a388e6..6707ab64d 100644
 +    }
 +    try testing.expectEqual(i, search.history_results.items.len);
 +    try expectHistoryRunsForTest(search);
++}
++
++test "search history run append frees all on allocation failure" {
++    const S = struct {
++        fn run(alloc: Allocator) !void {
++            var results: std.ArrayList(FlattenedHighlight) = .empty;
++            defer results.deinit(alloc);
++            var runs: std.ArrayList(ScreenSearch.HistoryRun) = .empty;
++            defer runs.deinit(alloc);
++            defer for (runs.items) |*r| r.deinit(alloc);
++
++            // The nodes are only compared. The needle covers two pages in
++            // the middle, so this makes three runs.
++            var nodes: [2]PageList.List.Node = undefined;
++            for ([_][]const usize{ &.{1}, &.{1}, &.{ 0, 1 }, &.{0} }) |idxs| {
++                var hl: FlattenedHighlight = .empty;
++                defer hl.deinit(testing.allocator);
++                for (idxs) |i| try hl.chunks.append(testing.allocator, .{
++                    .node = &nodes[i],
++                    .serial = i,
++                    .start = 0,
++                    .end = 1,
++                });
++
++                const len = results.items.len;
++                errdefer std.debug.assert(results.items.len == len);
++                try ScreenSearch.HistoryRun.append(alloc, &results, &runs, &hl);
++            }
++            try testing.expectEqual(4, results.items.len);
++            try testing.expectEqual(3, runs.items.len);
++        }
++    };
++    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{});
 +}
 +
 +test "search prune many history results" {
