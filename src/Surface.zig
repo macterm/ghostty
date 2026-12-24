@@ -180,9 +180,15 @@ readonly: bool = false,
 /// actual time, but we must be able to compare two subsequent timestamps to get
 /// the wall clock time that has elapsed between timestamps.
 command_timer: ?std.Io.Timestamp = null,
+/// The command that `command_timer` times, read at its start (fork patch
+/// 0019): the input cells of the prompt, while they are still on the screen.
+command_text: ?[:0]const u8 = null,
 
 /// Search state
 search: ?Search = null,
+
+/// The generation of the last search that started (Search.generation).
+search_generation: u32 = 0,
 
 /// Used to rate limit BEL handling.
 last_bell_time: ?std.Io.Timestamp = null,
@@ -211,7 +217,20 @@ const Search = struct {
     state: terminal.search.Thread,
     thread: std.Thread,
 
+    /// Tells the counts that this search sends from the counts of an
+    /// earlier search (apprt.surface.Message.SearchCount).
+    generation: u32,
+
+    /// Set before the join below. Every push of the search thread gives up
+    /// then: the app thread, which drains the surface mailbox, waits in the
+    /// join, and the renderer thread can wait on that full mailbox. This is
+    /// true at the end of a search with the surface open as well as at a
+    /// surface close.
+    stopping: std.atomic.Value(bool) = .init(false),
+
     pub fn deinit(self: *Search) void {
+        self.stopping.store(true, .release);
+
         // Notify the thread to stop
         self.state.stop.notify() catch |err| log.err(
             "error notifying search thread to stop, may stall err={}",
@@ -325,6 +344,8 @@ const DerivedConfig = struct {
     mouse_reporting: bool,
     mouse_scroll_multiplier: configpkg.MouseScrollMultiplier,
     mouse_shift_capture: configpkg.MouseShiftCapture,
+    smooth_scroll: bool,
+    smooth_scroll_rows: bool,
     fullscreen: configpkg.Fullscreen,
     macos_non_native_fullscreen: configpkg.NonNativeFullscreen,
     macos_option_as_alt: ?input.OptionAsAlt,
@@ -406,6 +427,8 @@ const DerivedConfig = struct {
             .mouse_reporting = config.@"mouse-reporting",
             .mouse_scroll_multiplier = config.@"mouse-scroll-multiplier",
             .mouse_shift_capture = config.@"mouse-shift-capture",
+            .smooth_scroll = config.@"smooth-scroll",
+            .smooth_scroll_rows = config.@"smooth-scroll-rows",
             .fullscreen = config.fullscreen,
             .macos_non_native_fullscreen = config.@"macos-non-native-fullscreen",
             .macos_option_as_alt = config.@"macos-option-as-alt",
@@ -468,6 +491,22 @@ const DerivedConfig = struct {
             .left = padding_left,
             .right = padding_right,
         };
+    }
+
+    /// `size` with the padding that this config gives it.
+    fn paddedSize(
+        self: *const DerivedConfig,
+        size: rendererpkg.Size,
+        x_dpi: f32,
+        y_dpi: f32,
+    ) rendererpkg.Size {
+        var result = size;
+        const explicit = self.scaledPadding(x_dpi, y_dpi);
+        switch (self.window_padding_balance) {
+            .false => result.padding = explicit,
+            else => |mode| result.balancePadding(explicit, mode),
+        }
+        return result;
     }
 };
 
@@ -662,43 +701,56 @@ pub fn init(
     // This separate block ({}) is important because our errdefers must
     // be scoped here to be valid.
     {
-        // Exec.init takes ownership of the env even if it fails, so the
-        // errdefer for it must not reach past the call.
-        const env = termio_env: {
-            var env = rt_surface.defaultTermioEnv() catch |err| env: {
-                // If an error occurs, we don't want to block surface startup.
-                log.warn("error getting env map for surface err={}", .{err});
-                break :env global.environMap() catch std.process.Environ.Map.init(alloc);
+        // A manual surface (the embedder feeds bytes and takes the writes
+        // through callbacks) has no subprocess: no env, no command, no pty.
+        const manual: ?termio.Manual.Config = if (comptime @hasDecl(apprt.runtime.Surface, "manualIO"))
+            rt_surface.manualIO()
+        else
+            null;
+
+        var io_backend: termio.Backend = backend: {
+            if (manual) |m| break :backend .{ .manual = termio.Manual.init(m) };
+
+            // Exec.init takes ownership of the env even if it fails, so the
+            // errdefer for it must not reach past the call.
+            const env = termio_env: {
+                var env = rt_surface.defaultTermioEnv() catch |err| env: {
+                    // If an error occurs, we don't want to block surface startup.
+                    log.warn("error getting env map for surface err={}", .{err});
+                    break :env global.environMap() catch std.process.Environ.Map.init(alloc);
+                };
+                errdefer env.deinit();
+
+                // don't leak GHOSTTY_LOG to any subprocesses
+                _ = env.orderedRemove("GHOSTTY_LOG");
+
+                var buf: [18]u8 = undefined;
+                try env.put(
+                    "GHOSTTY_SURFACE_ID",
+                    std.mem.print(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
+                );
+
+                break :termio_env env;
             };
-            errdefer env.deinit();
 
-            // don't leak GHOSTTY_LOG to any subprocesses
-            _ = env.orderedRemove("GHOSTTY_LOG");
-
-            var buf: [18]u8 = undefined;
-            try env.put(
-                "GHOSTTY_SURFACE_ID",
-                std.mem.print(&buf, "0x{x:0>16}", .{self.id}) catch unreachable,
-            );
-
-            break :termio_env env;
+            // Initialize our IO backend
+            const io_exec = try termio.Exec.init(alloc, .{
+                .command = command,
+                .command_wrapper = config.@"command-wrapper",
+                .env = env,
+                .env_override = config.env,
+                .shell_integration = config.@"shell-integration",
+                .shell_integration_features = config.@"shell-integration-features",
+                .cursor_blink = config.@"cursor-style-blink",
+                .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
+                .resources_dir = global.resourcesDir().host(),
+                .term = config.term,
+                .rt_pre_exec_info = .init(config),
+                .rt_post_fork_info = .init(config),
+            });
+            break :backend .{ .exec = io_exec };
         };
-
-        // Initialize our IO backend
-        var io_exec = try termio.Exec.init(alloc, .{
-            .command = command,
-            .env = env,
-            .env_override = config.env,
-            .shell_integration = config.@"shell-integration",
-            .shell_integration_features = config.@"shell-integration-features",
-            .cursor_blink = config.@"cursor-style-blink",
-            .working_directory = if (config.@"working-directory") |wd| wd.value() else null,
-            .resources_dir = global.resourcesDir().host(),
-            .term = config.term,
-            .rt_pre_exec_info = .init(config),
-            .rt_post_fork_info = .init(config),
-        });
-        errdefer io_exec.deinit();
+        errdefer io_backend.deinit();
 
         // Initialize our IO mailbox
         var io_mailbox = try termio.Mailbox.initSPSC(alloc);
@@ -712,7 +764,7 @@ pub fn init(
             .size = size,
             .full_config = config,
             .config = io_config,
-            .backend = .{ .exec = io_exec },
+            .backend = io_backend,
             .mailbox = io_mailbox,
             .renderer_state = &self.renderer_state,
             .renderer_wakeup = render_thread.wakeup,
@@ -827,8 +879,14 @@ pub fn init(
 }
 
 pub fn deinit(self: *Surface) void {
+    // Tell producers on the threads joined below that their consumers are
+    // going away, so a mailbox push blocked on a full queue gives up rather
+    // than holding the join forever (see renderer.State.closing).
+    self.renderer_state.closing.store(true, .release);
+
     // Stop search thread
     if (self.search) |*s| s.deinit();
+    if (self.command_text) |t| self.alloc.free(t);
 
     // Stop rendering thread
     {
@@ -1120,6 +1178,17 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             },
         },
 
+        .unknown_apc => |req| {
+            defer req.data.deinit();
+            _ = self.rt_app.performAction(
+                .{ .surface = self },
+                .unknown_apc,
+                .{ .data = req.data.slice(), .truncated = req.truncated },
+            ) catch |err| {
+                log.warn("apprt failed to notify of an unknown apc err={}", .{err});
+            };
+        },
+
         .pwd_change => |w| {
             defer w.deinit();
 
@@ -1157,6 +1226,8 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
 
         .scrollbar => |scrollbar| self.updateScrollbar(scrollbar),
 
+        .output_activity => |scrollbar| self.updateOutputActivity(scrollbar),
+
         .present_surface => try self.presentSurface(),
 
         .password_input => |v| try self.passwordInput(v),
@@ -1193,6 +1264,14 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
 
         .start_command => {
             self.command_timer = .now(global.io(), .awake);
+            // The command's text, now: a command that clears the screen or
+            // prints more than a screen takes it away before it ends.
+            if (self.command_text) |t| self.alloc.free(t);
+            self.command_text = text: {
+                self.renderer_state.mutex.lockUncancelable(global.io());
+                defer self.renderer_state.mutex.unlock(global.io());
+                break :text self.io.terminal.screens.active.commandInputString(self.alloc) catch null;
+            };
         },
 
         .stop_command => |v| timer: {
@@ -1210,12 +1289,18 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             };
             log.debug("command took {f}", .{duration});
 
+            const command = self.command_text;
+            defer {
+                if (command) |t| self.alloc.free(t);
+                self.command_text = null;
+            }
             _ = self.rt_app.performAction(
                 .{ .surface = self },
                 .command_finished,
                 .{
                     .exit_code = v,
                     .duration = duration,
+                    .command = command,
                 },
             ) catch |err| {
                 log.warn("apprt failed to notify command finish={}", .{err});
@@ -1223,21 +1308,73 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         },
 
         .search_total => |v| {
+            if (!self.isCurrentSearch(v.generation)) return;
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
                 .search_total,
-                .{ .total = v },
+                .{ .total = v.value },
             );
         },
 
         .search_selected => |v| {
+            if (!self.isCurrentSearch(v.generation)) return;
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
                 .search_selected,
-                .{ .selected = v },
+                .{ .selected = v.value },
             );
         },
     }
+}
+
+/// True if a count of the given search generation is for the search that
+/// runs now. A count of a search that ended can still be in the mailbox
+/// (see endSearch).
+fn isCurrentSearch(self: *const Surface, generation: u32) bool {
+    const s = if (self.search) |*s| s else return false;
+    return s.generation == generation;
+}
+
+/// Stop the search thread, then reset the search state of the renderer and
+/// the counts in the apprt. Call this on the app thread with the surface
+/// open.
+///
+/// The search thread sends no reset of its own: its pushes give up during
+/// the join (Search.stopping), and a dropped reset would leave an old
+/// highlight or count. The resets here come after all that the search
+/// thread pushed. A count that is still in the surface mailbox is dropped
+/// when it arrives (isCurrentSearch).
+fn endSearch(self: *Surface) void {
+    const s: *Search = if (self.search) |*s| s else return;
+    s.deinit();
+    self.search = null;
+
+    _ = self.renderer_thread.mailbox.push(
+        global.io(),
+        .{ .search_selected_match = null },
+        .forever,
+    );
+    _ = self.renderer_thread.mailbox.push(
+        global.io(),
+        .{ .search_viewport_matches = .{
+            .arena = .init(self.alloc),
+            .matches = &.{},
+        } },
+        .forever,
+    );
+    self.renderer_thread.wakeup.notify() catch |err|
+        log.warn("error notifying the renderer of the search end err={}", .{err});
+
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .search_total,
+        .{ .total = null },
+    ) catch |err| log.warn("apprt failed to clear the search total err={}", .{err});
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .search_selected,
+        .{ .selected = null },
+    ) catch |err| log.warn("apprt failed to clear the search selection err={}", .{err});
 }
 
 fn selectionScrollTick(self: *Surface) !void {
@@ -1255,16 +1392,16 @@ fn selectionScrollTick(self: *Surface) !void {
     }
 
     const pos = try self.rt_surface.getCursorPos();
-    const pos_vp = self.posToViewport(pos.x, pos.y);
 
     // We need our locked state for the remainder
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
     const t: *terminal.Terminal = self.renderer_state.terminal;
+    const pos_vp = self.posToViewport(pos.x, pos.y);
 
     const selection = self.mouse.selection_gesture.autoscrollTick(t, .{
         .viewport = pos_vp,
-        .xpos = pos.x,
+        .xpos = self.zoom().inverse(pos.x, pos.y).x,
         .ypos = pos.y,
         .rectangle = SurfaceMouse.isRectangleSelectState(self.mouse.mods),
         .word_boundary_codepoints = self.config.selection_word_chars,
@@ -1386,6 +1523,8 @@ fn childExitedAbnormally(
     // Build up our command for the error message
     const command = try std.mem.join(alloc, " ", switch (self.io.backend) {
         .exec => |*exec| exec.subprocess.args,
+        // No child process, so no exit to report.
+        .manual => return,
     });
     const runtime_str = try alloc.print("{d} ms", .{info.runtime_ms});
 
@@ -1498,6 +1637,16 @@ fn searchCallback_(
     event: terminal.search.Thread.Event,
 ) !void {
     // NOTE: This runs on the search thread.
+    //
+    // The app thread joins this thread at the end of a search and at a
+    // surface close. Every push here gives up then (Search.stopping): the
+    // surface mailbox is drained by the app thread, and the renderer thread
+    // can itself wait on a full surface mailbox. Surface.endSearch resets
+    // the renderer and the counts after the join.
+    //
+    // The search fields read here are set before this thread starts and
+    // stay until after the join.
+    const search: *const Search = &self.search.?;
 
     switch (event) {
         .viewport_matches => |matches_unowned| {
@@ -1508,15 +1657,22 @@ fn searchCallback_(
             const matches = try alloc.dupe(terminal.highlight.Flattened, matches_unowned);
             for (matches) |*m| m.* = try m.clone(alloc);
 
-            _ = self.renderer_thread.mailbox.push(
+            if (self.renderer_thread.mailbox.push(
                 global.io(),
                 .{ .search_viewport_matches = .{
                     .arena = arena,
                     .matches = matches,
                 } },
-                .forever,
-            );
-            try self.renderer_thread.wakeup.notify();
+                .{ .abort = &search.stopping },
+            ) == 0) {
+                arena.deinit();
+                return;
+            }
+
+            // The renderer owns the arena now, so an error here must not
+            // reach the errdefer above.
+            self.renderer_thread.wakeup.notify() catch |err|
+                log.warn("error notifying the renderer of search matches err={}", .{err});
         },
 
         .selected_match => |selected_| {
@@ -1527,32 +1683,38 @@ fn searchCallback_(
                 const alloc = arena.allocator();
                 const match = try sel.highlight.clone(alloc);
 
-                _ = self.renderer_thread.mailbox.push(
+                if (self.renderer_thread.mailbox.push(
                     global.io(),
                     .{ .search_selected_match = .{
                         .arena = arena,
                         .match = match,
                     } },
-                    .forever,
-                );
+                    .{ .abort = &search.stopping },
+                ) == 0) arena.deinit();
 
                 // Send the selected index to the surface mailbox
                 _ = self.surfaceMailbox().push(
-                    .{ .search_selected = sel.idx },
-                    .forever,
+                    .{ .search_selected = .{
+                        .generation = search.generation,
+                        .value = sel.idx,
+                    } },
+                    .{ .abort = &search.stopping },
                 );
             } else {
                 // Reset our selected match
                 _ = self.renderer_thread.mailbox.push(
                     global.io(),
                     .{ .search_selected_match = null },
-                    .forever,
+                    .{ .abort = &search.stopping },
                 );
 
                 // Reset the selected index
                 _ = self.surfaceMailbox().push(
-                    .{ .search_selected = null },
-                    .forever,
+                    .{ .search_selected = .{
+                        .generation = search.generation,
+                        .value = null,
+                    } },
+                    .{ .abort = &search.stopping },
                 );
             }
 
@@ -1561,38 +1723,18 @@ fn searchCallback_(
 
         .total_matches => |total| {
             _ = self.surfaceMailbox().push(
-                .{ .search_total = total },
-                .forever,
-            );
-        },
-
-        // When we quit, tell our renderer to reset any search state.
-        .quit => {
-            _ = self.renderer_thread.mailbox.push(
-                global.io(),
-                .{ .search_selected_match = null },
-                .forever,
-            );
-            _ = self.renderer_thread.mailbox.push(
-                global.io(),
-                .{ .search_viewport_matches = .{
-                    .arena = .init(self.alloc),
-                    .matches = &.{},
+                .{ .search_total = .{
+                    .generation = search.generation,
+                    .value = total,
                 } },
-                .forever,
-            );
-            try self.renderer_thread.wakeup.notify();
-
-            // Reset search totals in the surface
-            _ = self.surfaceMailbox().push(
-                .{ .search_total = null },
-                .forever,
-            );
-            _ = self.surfaceMailbox().push(
-                .{ .search_selected = null },
-                .forever,
+                .{ .abort = &search.stopping },
             );
         },
+
+        // Surface.endSearch resets the renderer and the counts after the
+        // join. A reset from here could be dropped (Search.stopping is
+        // already set when this thread quits) and leave old state.
+        .quit => {},
 
         // Unhandled, so far.
         .complete => {},
@@ -1810,6 +1952,22 @@ fn redraw(self: *Surface) void {
         {},
     ) catch |err| {
         log.warn("failed to notify app of frame present err={}", .{err});
+    };
+}
+
+/// Called on each throttled output-activity heartbeat from the IO path.
+/// Unlike `.scrollbar` (a renderer-track signal that stops while the
+/// surface is occluded), this fires whenever the child produces output
+/// regardless of visibility, so embedders can drive an activity indicator
+/// for in-place TUI redraws and backgrounded surfaces. The payload carries
+/// the current scrollbar geometry.
+fn updateOutputActivity(self: *Surface, scrollbar: terminal.Scrollbar) void {
+    _ = self.rt_app.performAction(
+        .{ .surface = self },
+        .output_activity,
+        scrollbar,
+    ) catch |err| {
+        log.warn("failed to notify app of output activity err={}", .{err});
     };
 }
 
@@ -2103,7 +2261,13 @@ pub fn dumpTextLocked(
         // selection is within the viewport.
 
         // Our top-left point. If it doesn't exist in the viewport it must
-        // be before and we can return (0,0).
+        // be before, and the viewport text starts at (0,0).
+        const shift = self.viewportShift();
+        // The revealed row above the viewport where the text point is,
+        // when the selection starts above the viewport (1 is the row just
+        // above), and its column.
+        var tl_above: ?usize = null;
+        var tl_above_col: usize = 0;
         const tl_pt: terminal.Point = self.io.terminal.screens.active.pages.pointFromPin(
             .viewport,
             tl_pin,
@@ -2112,6 +2276,18 @@ pub fn dumpTextLocked(
                 assert(tl_pin.before(vp_tl_pin));
             }
 
+            // Smooth scrolling can draw rows above the viewport (see
+            // `posToPin`). A selection that starts on one of them has its
+            // text point on that row and column. A selection that starts
+            // above them has its point on the topmost row drawn, where its
+            // drawn text starts.
+            if (shift.rowAboveOf(self.io.terminal.screens.active, tl_pin)) |above| {
+                tl_above = above;
+                tl_above_col = tl_pin.x;
+            } else if (shift.overscan.above > 0) {
+                tl_above = shift.overscan.above;
+                tl_above_col = if (sel.rectangle) tl_pin.x else 0;
+            }
             break :tl .{ .viewport = .{} };
         };
 
@@ -2136,12 +2312,23 @@ pub fn dumpTextLocked(
 
         // Our sizes are all scaled so we need to send the unscaled values back.
         const content_scale = self.rt_surface.getContentScale() catch .{ .x = 1, .y = 1 };
+        const z = self.zoom();
+        // The cell of the text point: the top-left cell, or the cell of a
+        // revealed row above the viewport (a negative row).
+        const point_col: usize = if (tl_above != null) tl_above_col else tl_coord.x;
+        const point_row: f64 = if (tl_above) |above|
+            -@as(f64, @floatFromInt(above))
+        else
+            @floatFromInt(tl_coord.y);
         const x: f64 = x: {
             // Simple x * cell width gives the left
-            var x: f64 = @floatFromInt(tl_coord.x * self.size.cell.width);
+            var x: f64 = @floatFromInt(point_col * self.size.cell.width);
 
             // Add padding
             x += @floatFromInt(self.size.padding.left);
+
+            // Zoom
+            x = z.forward(x, 0).x;
 
             // Scale
             x /= content_scale.x;
@@ -2150,7 +2337,7 @@ pub fn dumpTextLocked(
         };
         const y: f64 = y: {
             // Simple y * cell height gives the top
-            var y: f64 = @floatFromInt(tl_coord.y * self.size.cell.height);
+            var y: f64 = point_row * @as(f64, @floatFromInt(self.size.cell.height));
 
             // We want the text baseline
             y += @floatFromInt(self.size.cell.height);
@@ -2158,6 +2345,19 @@ pub fn dumpTextLocked(
 
             // Add padding
             y += @floatFromInt(self.size.padding.top);
+
+            // Of the row as it is drawn (see `imePointScaled`). A
+            // viewport row is less than the row count, so the cast holds.
+            // Scroll regions cover viewport rows only, so a revealed row
+            // has no region shift.
+            y += shift.pixel_offset;
+            if (tl_above == null) y += self.regionShifts().offsetAt(
+                tl_coord.x,
+                @intCast(tl_coord.y),
+            );
+
+            // Zoom
+            y = z.forward(0, y).y;
 
             // Scale
             y /= content_scale.y;
@@ -2239,17 +2439,23 @@ fn resolvePathForOpening(
 
 /// Returns the x/y coordinate of where the IME (Input Method Editor)
 /// keyboard should be rendered.
-pub fn imePoint(self: *const Surface) apprt.IMEPos {
+pub fn imePoint(self: *Surface) apprt.IMEPos {
     const content_scale = self.rt_surface.getContentScale() catch .{ .x = 1, .y = 1 };
     return self.imePointScaled(content_scale);
 }
 
 /// Same as `imePoint`, but divides our sizes by the given scale instead
 /// of the content scale.
-pub fn imePointScaled(self: *const Surface, scale: apprt.ContentScale) apprt.IMEPos {
+pub fn imePointScaled(self: *Surface, scale: apprt.ContentScale) apprt.IMEPos {
     self.renderer_state.mutex.lockUncancelable(global.io());
     const cursor = self.renderer_state.terminal.screens.active.cursor;
     const preedit_width: usize = if (self.renderer_state.preedit) |preedit| preedit.width() else 0;
+    // Smooth scrolling draws the grid, and the cursor with it, shifted, and
+    // a region scroll animation shifts the cursor's region further still.
+    const shift = self.viewportPixelShift() +
+        self.regionShifts().offsetAt(cursor.x, cursor.y);
+    // The zoom applies last, as the picture is drawn.
+    const z = self.zoom();
     self.renderer_state.mutex.unlock(global.io());
 
     // TODO: need to handle when scrolling and the cursor is not
@@ -2264,6 +2470,9 @@ pub fn imePointScaled(self: *const Surface, scale: apprt.ContentScale) apprt.IME
         // We want the midpoint
         x += @as(f64, @floatFromInt(self.size.cell.width)) / 2;
 
+        // Zoom
+        x = z.forward(x, 0).x;
+
         // And scale it
         x /= scale.x;
 
@@ -2277,6 +2486,12 @@ pub fn imePointScaled(self: *const Surface, scale: apprt.ContentScale) apprt.IME
         // We want the bottom
         y += @floatFromInt(self.size.cell.height);
 
+        // Of the row as it is drawn
+        y += shift;
+
+        // Zoom
+        y = z.forward(0, y).y;
+
         // And scale it
         y /= scale.y;
 
@@ -2287,6 +2502,7 @@ pub fn imePointScaled(self: *const Surface, scale: apprt.ContentScale) apprt.IME
     // rendering only renders in a single line.
     const height: f64 = height: {
         var height: f64 = @floatFromInt(self.size.cell.height);
+        height *= z.scale_y;
         height /= scale.y;
         break :height height;
     };
@@ -2306,7 +2522,7 @@ pub fn imePointScaled(self: *const Surface, scale: apprt.ContentScale) apprt.IME
         // that is so I'm going to just leave this comment here so its known
         // that I left this out on purpose pending more investigation.
 
-        break :width width;
+        break :width width * z.scale_x;
     };
 
     return .{
@@ -2546,12 +2762,18 @@ fn setSelectionAndCopy(self: *Surface, sel: terminal.Selection) !void {
 /// Change the cell size for the terminal grid. This can happen as
 /// a result of changing the font size at runtime.
 fn setCellSize(self: *Surface, size: rendererpkg.CellSize) !void {
-    // Update our cell size within our size struct
+    // Update our cell size within our size struct. The padding comes from the
+    // config, so a config update gives an open surface its new padding here.
+    const previous = self.size;
     self.size.cell = size;
-    self.balancePaddingIfNeeded();
+    self.updatePadding();
 
-    // Notify the terminal
-    self.queueIo(.{ .resize = self.size }, .unlocked);
+    // Notify the terminal, which notifies the renderer. Each config update
+    // comes here, so do it only for a new size: a resize ends synchronized
+    // output, and sends a report to a program that asked for size reports.
+    if (!std.meta.eql(previous, self.size)) {
+        self.queueIo(.{ .resize = self.size }, .unlocked);
+    }
 
     // Update our terminal default size if necessary.
     self.recomputeInitialSize() catch |err| {
@@ -2656,7 +2878,7 @@ pub fn sizeCallback(self: *Surface, size: apprt.SurfaceSize) !void {
 fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
     // Save our screen size
     self.size.screen = size;
-    self.balancePaddingIfNeeded();
+    self.updatePadding();
 
     // Recalculate our grid size. Because Ghostty supports fluid resizing,
     // its possible the grid doesn't change at all even if the screen size changes.
@@ -2686,13 +2908,12 @@ fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
     };
 }
 
-/// Recalculate the balanced padding if needed.
-fn balancePaddingIfNeeded(self: *Surface) void {
-    if (self.config.window_padding_balance == .false) return;
+/// Recalculate the padding from the config, the content scale and the size.
+fn updatePadding(self: *Surface) void {
     const content_scale = try self.rt_surface.getContentScale();
     const x_dpi = content_scale.x * font.face.default_dpi;
     const y_dpi = content_scale.y * font.face.default_dpi;
-    self.size.balancePadding(self.config.scaledPadding(x_dpi, y_dpi), self.config.window_padding_balance);
+    self.size = self.config.paddedSize(self.size, x_dpi, y_dpi);
 }
 
 /// Called to set the preedit state for character input. Preedit is used
@@ -3810,15 +4031,87 @@ pub fn scrollCallback(
             return;
         }
 
-        if (y.delta != 0) {
-            // Modify our viewport, this requires a lock since it affects
-            // rendering. We have to switch signs here because our delta
-            // is negative down but our viewport is positive down.
-            self.io.terminal.scrollViewport(.{ .delta = y.delta * -1 });
+        const screen = self.io.terminal.screens.active;
+
+        // Smooth scrolling by rows (`smooth-scroll-rows`): the sub-row
+        // remainder stays an accumulator detail, as without smooth
+        // scrolling, and each row the viewport actually moves is drawn
+        // from where it was. The offset carries that distance and the
+        // renderer eases it home (`decayViewportScroll`); a move while
+        // one is easing adds to what is drawn, so a gesture reads as one
+        // continuous motion. Rows the viewport could not move (the top or
+        // bottom of scrollback) move nothing.
+        if (self.config.smooth_scroll and self.config.smooth_scroll_rows) {
+            if (y.delta != 0) {
+                const drawn = screen.viewport_pixel_offset;
+                const before = screen.pages.scrollbar().offset;
+                self.io.terminal.scrollViewport(.{ .delta = y.delta * -1 });
+                const after = screen.pages.scrollbar().offset;
+                screen.viewport_pixel_offset = rowScrollOffset(
+                    drawn,
+                    before,
+                    after,
+                    @floatFromInt(self.size.cell.height),
+                    screen.pages.rows,
+                );
+            }
+        } else {
+            if (y.delta != 0) {
+                // Modify our viewport, this requires a lock since it affects
+                // rendering. We have to switch signs here because our delta
+                // is negative down but our viewport is positive down.
+                self.io.terminal.scrollViewport(.{ .delta = y.delta * -1 });
+            }
+
+            // Smooth scrolling: publish the sub-row remainder of a precision
+            // gesture so the renderer can draw the viewport between rows.
+            // scrollViewport above reset the previous remainder; a discrete
+            // wheel never has one, and with the key off the remainder stays
+            // an accumulator detail. Sign matches yoff: positive is content
+            // moving down. The renderer validates it against the screen.
+            screen.viewport_pixel_offset =
+                if (self.config.smooth_scroll and scroll_mods.precision)
+                    self.mouse.pending_scroll_y
+                else
+                    0;
+            // A wheel takes over from a keyboard move that is still easing.
+            screen.viewport_offset_eases = false;
         }
     }
 
     try self.queueRender();
+}
+
+/// The viewport offset that keeps what is drawn in place across a row-level
+/// move under `smooth-scroll-rows`: the viewport went from scrollbar row
+/// `before` to `after`, so the content is drawn that many rows from where
+/// it now belongs, plus whatever was still easing in (`drawn`). Positive is
+/// content drawn below its place, as for `Screen.viewport_pixel_offset`.
+/// Capped at a screen's height either way: past that none of what was on
+/// screen is left to keep in place.
+fn rowScrollOffset(
+    drawn: f64,
+    before: usize,
+    after: usize,
+    cell_height: f64,
+    rows: usize,
+) f64 {
+    const moved: f64 = @as(f64, @floatFromInt(after)) - @as(f64, @floatFromInt(before));
+    const limit: f64 = @as(f64, @floatFromInt(rows)) * cell_height;
+    return std.math.clamp(drawn + moved * cell_height, -limit, limit);
+}
+
+test "rowScrollOffset keeps the drawn content in place" {
+    const testing = std.testing;
+    // Scrolling back two rows: the content is drawn two rows up, and slides
+    // down into place.
+    try testing.expectEqual(-20, rowScrollOffset(0, 50, 48, 10, 24));
+    // Forward one row while 4px of an earlier move is still easing in.
+    try testing.expectEqual(14, rowScrollOffset(4, 48, 49, 10, 24));
+    // Clamped at the bottom of scrollback: nothing moved, nothing to ease.
+    try testing.expectEqual(0, rowScrollOffset(0, 76, 76, 10, 24));
+    // A jump past a screen keeps no more than a screen to slide through.
+    try testing.expectEqual(-240, rowScrollOffset(-50, 500, 100, 10, 24));
 }
 
 /// This is called when the content scale of the surface changes. The surface
@@ -3847,14 +4140,9 @@ pub fn contentScaleCallback(self: *Surface, content_scale: apprt.ContentScale) !
 
     try self.setFontSize(size);
 
-    // Update our padding which is dependent on DPI. We only do this for
-    // unbalanced padding since balanced padding is not dependent on DPI.
-    if (self.config.window_padding_balance == .false) {
-        self.size.padding = self.config.scaledPadding(x_dpi, y_dpi);
-    }
-
-    // Force a resize event because the change in padding will affect
-    // pixel-level changes to the renderer and viewport.
+    // Force a resize event because the change in padding, which depends on
+    // the DPI (`updatePadding`), will affect pixel-level changes to the
+    // renderer and viewport.
     try self.resize(self.size.screen);
 }
 
@@ -3912,10 +4200,7 @@ fn mouseReport(
         .button = button,
         .action = action,
         .mods = mods,
-        .pos = .{
-            .x = pos.x,
-            .y = pos.y,
-        },
+        .pos = self.mouseReportPos(pos),
     }, encoding_opts) catch |err| switch (err) {
         error.WriteFailed => {
             // This should never happen since mouse events should never
@@ -4056,13 +4341,10 @@ pub fn mouseButtonCallback(
         // If we can't map the release position to a cell, pass null so the
         // gesture can conservatively treat the release as having moved away
         // from the pressed cell.
-        const release_pin: ?terminal.Pin = if (release_pos) |pos| pin: {
-            const release_vp = self.posToViewport(pos.x, pos.y);
-            break :pin self.io.terminal.screens.active.pages.pin(.{ .viewport = .{
-                .x = release_vp.x,
-                .y = release_vp.y,
-            } });
-        } else null;
+        const release_pin: ?terminal.Pin = if (release_pos) |pos|
+            self.posToPin(pos.x, pos.y)
+        else
+            null;
         self.mouse.selection_gesture.release(
             self.renderer_state.terminal,
             .{ .pin = release_pin },
@@ -4082,7 +4364,11 @@ pub fn mouseButtonCallback(
         // being updated on every mouse move which would be noisy.
         if (self.config.copy_on_select != .none) {
             const prev_ = self.io.terminal.screens.active.selection;
-            if (prev_) |prev| {
+            if (prev_) |prev| copy: {
+                // The one-cell cursor of a keyboard copy mode, which a
+                // click puts down, is not a copy.
+                if (self.io.terminal.flags.selection_cursor and
+                    prev.start().eql(prev.end())) break :copy;
                 try self.setSelectionAndCopy(terminal.Selection.init(
                     prev.start(),
                     prev.end(),
@@ -4160,33 +4446,23 @@ pub fn mouseButtonCallback(
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
         const t: *terminal.Terminal = self.renderer_state.terminal;
-        const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
 
         const pos = try self.rt_surface.getCursorPos();
-        const pin = pin: {
-            const pt_viewport = self.posToViewport(pos.x, pos.y);
-            const pin = screen.pages.pin(.{
-                .viewport = .{
-                    .x = pt_viewport.x,
-                    .y = pt_viewport.y,
-                },
-            }) orelse {
-                // Weird... our viewport x/y that we just converted isn't
-                // found in our pages. This is probably a bug but we don't
-                // want to crash in releases because its harmless. So, we
-                // only assert in debug mode.
-                if (comptime std.debug.runtime_safety) unreachable;
-                break :click;
-            };
-
-            break :pin pin;
+        const pin = self.posToPin(pos.x, pos.y) orelse {
+            // Weird... our viewport x/y that we just converted isn't
+            // found in our pages. This is probably a bug but we don't
+            // want to crash in releases because its harmless. So, we
+            // only assert in debug mode.
+            if (comptime std.debug.runtime_safety) unreachable;
+            break :click;
         };
 
+        const base = self.zoom().inverse(pos.x, pos.y);
         var press_selection = try self.mouse.selection_gesture.press(t, .{
             .time = std.Io.Timestamp.now(global.io(), .awake),
             .pin = pin,
-            .xpos = pos.x,
-            .ypos = pos.y,
+            .xpos = base.x,
+            .ypos = base.y,
             .max_distance = @floatFromInt(self.size.cell.width),
             .repeat_interval = self.config.mouse_interval,
             .word_boundary_codepoints = self.config.selection_word_chars,
@@ -4200,7 +4476,16 @@ pub fn mouseButtonCallback(
         // The gesture owns the standard single/double/triple-click selection
         // behavior. Surface keeps terminal-surface-specific overrides here.
         switch (self.mouse.selection_gesture.left_click_count) {
-            1 => {},
+            // A keyboard copy mode owns the cursor (`flags.selection_cursor`):
+            // a plain click moves it to the cell under the pointer, as a
+            // motion would, instead of clearing the selection, which would
+            // send the cursor back to the program's. A shift-click still
+            // extends (the gesture gave a selection). The rectangle flag of
+            // a block selection stays, so the mode's shape does not change.
+            1 => if (t.flags.selection_cursor and press_selection == null) {
+                const rectangle = if (t.screens.active.selection) |sel| sel.rectangle else false;
+                press_selection = terminal.Selection.init(pin, pin, rectangle);
+            },
 
             // Double click on a URL selects the entire URL instead of the
             // standard word selection returned by the gesture.
@@ -4263,19 +4548,9 @@ pub fn mouseButtonCallback(
         // Get our viewport pin
         const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
         const pos = try self.rt_surface.getCursorPos();
-        const pin = pin: {
-            const pt_viewport = self.posToViewport(pos.x, pos.y);
-            const pin = screen.pages.pin(.{
-                .viewport = .{
-                    .x = pt_viewport.x,
-                    .y = pt_viewport.y,
-                },
-            }) orelse {
-                if (comptime std.debug.runtime_safety) unreachable;
-                break :sel;
-            };
-
-            break :pin pin;
+        const pin = self.posToPin(pos.x, pos.y) orelse {
+            if (comptime std.debug.runtime_safety) unreachable;
+            break :sel;
         };
 
         switch (self.config.right_click_action) {
@@ -4784,9 +5059,6 @@ pub fn cursorPosCallback(
     // Update our modifiers if they changed
     if (mods) |v| try self.mouseModsChanged(v);
 
-    // The mouse position in the viewport
-    const pos_vp = self.posToViewport(pos.x, pos.y);
-
     // We always reset the over link status because it will be reprocessed
     // below. But we need the old value to know if we need to undo mouse
     // shape changes.
@@ -4796,6 +5068,9 @@ pub fn cursorPosCallback(
     // We are reading/writing state for the remainder
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
+
+    // The mouse position in the viewport
+    const pos_vp = self.posToViewport(pos.x, pos.y);
 
     // Update our mouse state. We set this to null initially because we only
     // want to set it when we're not selecting or doing any other mouse
@@ -4884,13 +5159,7 @@ pub fn cursorPosCallback(
         try self.queueRender();
 
         // Convert to points
-        const screen: *terminal.Screen = t.screens.active;
-        const pin = screen.pages.pin(.{
-            .viewport = .{
-                .x = pos_vp.x,
-                .y = pos_vp.y,
-            },
-        }) orelse {
+        const pin = self.posToPin(pos.x, pos.y) orelse {
             if (comptime std.debug.runtime_safety) unreachable;
             return;
         };
@@ -4898,7 +5167,7 @@ pub fn cursorPosCallback(
         // Perform our drag behavior in our gesture handler.
         const drag_selection = self.mouse.selection_gesture.drag(t, .{
             .pin = pin,
-            .xpos = pos.x,
+            .xpos = self.zoom().inverse(pos.x, pos.y).x,
             .ypos = pos.y,
             .rectangle = SurfaceMouse.isRectangleSelectState(self.mouse.mods),
             .word_boundary_codepoints = self.config.selection_word_chars,
@@ -4954,18 +5223,240 @@ pub fn colorSchemeCallback(self: *Surface, scheme: apprt.ColorScheme) !void {
     self.queueIo(.{ .color_scheme_report = .{ .force = false } }, .unlocked);
 }
 
-pub fn posToViewport(self: Surface, xpos: f64, ypos: f64) terminal.point.Coordinate {
+/// The viewport cell under a surface position.
+///
+/// Precondition: the render_state mutex must be held.
+pub fn posToViewport(self: *Surface, xpos: f64, ypos: f64) terminal.point.Coordinate {
+    const base = self.zoom().inverse(xpos, ypos);
+    return self.basePosToViewport(base.x, base.y);
+}
+
+/// `posToViewport` for a point in base surface pixels, with the zoom
+/// already undone.
+///
+/// Precondition: the render_state mutex must be held.
+fn basePosToViewport(self: *Surface, xpos: f64, ypos: f64) terminal.point.Coordinate {
+    // Smooth scrolling draws the viewport shifted by a sub-row offset, and
+    // a region scroll animation draws its region's content further off
+    // still; undo both so the hit-tested cell is the one under the pointer.
+    const offset: f64 = self.viewportPixelShift();
+    const y = self.regionContentY(xpos, ypos - offset);
+
     // Get our grid cell
-    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = xpos, .y = ypos } };
+    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = xpos, .y = y } };
     const grid = coord.convert(.grid, self.size).grid;
     return .{ .x = grid.x, .y = grid.y };
+}
+
+/// The zoom of the picture as the renderer draws it (`renderer.Zoom.view`):
+/// resolved for the surface's size, with whole-pixel zoomed cells. A
+/// pointer becomes a cell through its inverse: `posToViewport`, `posToPin`,
+/// `mouseReportPos`, and the x of a selection. A selection keeps its y on
+/// screen, so a drag past the edge still scrolls. A cell
+/// becomes a point for the host through its forward: `imePointScaled`
+/// and the text point of `dumpTextLocked`.
+///
+/// Precondition: the render_state mutex must be held.
+fn zoom(self: *const Surface) rendererpkg.Zoom.View {
+    return self.renderer_state.zoom.view(self.size);
+}
+
+/// The zoom that `request` (in surface pixels, as `setZoom` takes it)
+/// draws with on this surface at its size now (`renderer.Zoom.view`):
+/// whole-pixel cells and the first cell on a whole pixel. A host that
+/// scales a layer by it scales with the same steps as the frame that
+/// libghostty draws next. Main thread only, where the size changes.
+pub fn zoomView(self: *const Surface, request: rendererpkg.Zoom) rendererpkg.Zoom.View {
+    return request.view(self.size);
+}
+
+/// The zoom that the frame on screen was drawn with (see
+/// `Renderer.zoomShown`). Exact on the main thread on macOS.
+pub fn zoomShown(self: *Surface) rendererpkg.Zoom.View {
+    return self.renderer.zoomShown();
+}
+
+/// Set the zoom of the picture, in surface pixels: `scale` about the
+/// anchor (`anchor_x`, `anchor_y`), then a move by (`pan_x`, `pan_y`).
+/// A scale of 1 is no zoom. The values are kept as given and resolved at
+/// each use (`renderer.Zoom.view`). This writes only the zoom: the
+/// font size, the grid and the pty size do not change. The renderer
+/// draws the next frame with it.
+///
+/// A zoom moves the cell under a pointer that does not move, and the
+/// embedded apprt sends no pointer event for a still pointer. So the link
+/// hover is found again here from the last pointer position.
+pub fn setZoom(self: *Surface, request: rendererpkg.Zoom) void {
+    {
+        self.renderer_state.mutex.lockUncancelable(global.io());
+        defer self.renderer_state.mutex.unlock(global.io());
+        self.renderer_state.zoom = request;
+        self.refreshLinksAfterZoom() catch |err| {
+            log.warn("failed to refresh links after a zoom err={}", .{err});
+        };
+    }
+    self.queueRender() catch |err| {
+        log.warn("error queueing a render after a zoom err={}", .{err});
+    };
+}
+
+/// Find the link hover again at the last pointer position, with the
+/// zoom that was just set. The same gate as `cursorPosCallback`: when
+/// the program gets mouse reports, the pointer is not for links.
+///
+/// Precondition: the render_state mutex must be held.
+fn refreshLinksAfterZoom(self: *Surface) !void {
+    if (self.io.terminal.flags.mouse_event != .none and
+        !(self.mouse.mods.shift and !self.mouseShiftCapture(false))) return;
+
+    const pos = try self.rt_surface.getCursorPos();
+    if (pos.x < 0 or pos.y < 0) return;
+
+    // As `cursorPosCallback` does: clear the old hover first, so that
+    // a cell with no link under the pointer shows no highlight.
+    const over_link = self.mouse.over_link;
+    self.mouse.over_link = false;
+    self.renderer_state.mouse.point = null;
+    self.renderer_state.terminal.screens.active.dirty.hyperlink_hover = true;
+    try self.mouseRefreshLinks(pos, self.posToViewport(pos.x, pos.y), over_link);
+}
+
+/// How far below its row-aligned position the renderer draws the
+/// viewport's first row, in pixels: the remainder of a scroll gesture plus
+/// the height the viewport's rows don't account for, which under
+/// `smooth-scroll` the grid sits on rather than leaving as padding.
+///
+/// Resolved by the function the render state draws with
+/// (`terminal.RenderState.resolveShift`), against the geometry the
+/// renderer hands it (`viewportGeometry` in renderer/generic.zig) — never
+/// re-derived here. The render state drops a shift it has no row to
+/// reveal, and an earlier copy of the arithmetic here, which kept it, put
+/// the pointer a row off in exactly those places (macterm#433).
+///
+/// Precondition: the render_state mutex must be held.
+fn viewportPixelShift(self: *const Surface) f64 {
+    return self.viewportShift().pixel_offset;
+}
+
+/// The whole smooth-scroll shift the renderer draws, rows revealed and all;
+/// see `viewportPixelShift`.
+///
+/// Precondition: the render_state mutex must be held.
+fn viewportShift(self: *const Surface) terminal.RenderState.Shift {
+    const geometry: terminal.RenderState.Geometry = if (self.config.smooth_scroll) .{
+        .cell_height = self.size.cell.height,
+        // By rows the leftover stays padding; see `viewportGeometry`.
+        .terminal_height = if (self.config.smooth_scroll_rows)
+            0
+        else
+            self.size.terminal().height,
+    } else .none;
+    return terminal.RenderState.resolveShift(
+        self.io.terminal.screens.active,
+        geometry,
+    );
+}
+
+/// The pin of the cell drawn under a surface position. This is
+/// `posToViewport` (the zoom undone, then the shifts) resolved to a pin,
+/// except on the rows smooth scrolling
+/// reveals above the viewport: a grid shifted down draws the bottom of the
+/// scrollback row above the viewport — all of it, when the leftover height
+/// is nearly a cell — and a viewport coordinate, which cannot go above the
+/// viewport, clamps a point there to the first row. Selection resolves the
+/// pointer with this so that row selects like any other row drawn.
+///
+/// Precondition: the render_state mutex must be held.
+fn posToPin(self: *Surface, xpos: f64, ypos: f64) ?terminal.Pin {
+    const screen: *terminal.Screen = self.io.terminal.screens.active;
+    const base = self.zoom().inverse(xpos, ypos);
+    const pt = self.basePosToViewport(base.x, base.y);
+    const above = self.viewportShift().rowsAboveAt(
+        base.y - @as(f64, @floatFromInt(self.size.padding.top)),
+        @floatFromInt(self.size.cell.height),
+    );
+    if (above == 0) return screen.pages.pin(.{ .viewport = pt });
+    var pin = screen.pages.getTopLeft(.viewport).up(above) orelse return null;
+    pin.x = pt.x;
+    return pin;
+}
+
+/// The region scroll offsets of the frame on screen, as the shift between
+/// each region's content as drawn and where the terminal has it now
+/// (`terminal.RenderState.RegionShifts`). The renderer publishes them as
+/// it presents a frame, with the region scrolls it has taken in since
+/// folded in; the ones still pending on the screen are folded in here. So
+/// a program scrolling while the region eases home, as momentum scrolling
+/// does, never leaves a click resolving against rows that have moved.
+///
+/// Empty with smooth scrolling off, and when the frame on screen was drawn
+/// for another screen or grid size (its regions describe content that is
+/// gone, and the renderer drops them on its next update).
+///
+/// Precondition: the render_state mutex must be held.
+fn regionShifts(self: *Surface) terminal.RenderState.RegionShifts {
+    if (!self.config.smooth_scroll) return .{};
+    const t: *const terminal.Terminal = &self.io.terminal;
+    var shifts = self.renderer.regionShifts();
+    if (!shifts.describes(t)) return .{};
+    const cell_height: f64 = @floatFromInt(self.size.cell.height);
+    for (t.screens.active.region_scrolls.slice()) |scroll| {
+        shifts.addScroll(scroll, cell_height);
+    }
+    return shifts;
+}
+
+/// The surface y of where the terminal has the content drawn at (`xpos`,
+/// `ypos`), with the viewport's own shift already undone from `ypos`: moved
+/// by the region scroll animation drawn there (see `regionShifts`), if any.
+/// A point on a row the region has scrolled out resolves to its edge row.
+///
+/// Precondition: the render_state mutex must be held.
+fn regionContentY(self: *Surface, xpos: f64, ypos: f64) f64 {
+    const shifts = self.regionShifts();
+    if (shifts.len == 0) return ypos;
+    const left: f64 = @floatFromInt(self.size.padding.left);
+    const top: f64 = @floatFromInt(self.size.padding.top);
+    return shifts.contentY(
+        xpos - left,
+        ypos - top,
+        @floatFromInt(self.size.cell.width),
+        @floatFromInt(self.size.cell.height),
+    ) + top;
+}
+
+/// The pointer for a mouse report: where it falls on the grid as drawn
+/// (see `zoom`, `viewportPixelShift` and `regionContentY`), so a program
+/// is told the cell the user clicked. On each axis, a pointer outside the
+/// surface is left alone and one inside is kept inside, so whether an
+/// event happened outside the viewport is still decided by where the
+/// pointer really is.
+///
+/// Precondition: the render_state mutex must be held.
+fn mouseReportPos(self: *Surface, pos: apprt.CursorPos) input.mouse_encode.Event.Pos {
+    const width: f32 = @floatFromInt(self.size.screen.width);
+    const height: f32 = @floatFromInt(self.size.screen.height);
+    const base = self.zoom().inverse(pos.x, pos.y);
+    const x: f32 = if (pos.x < 0 or pos.x > width)
+        pos.x
+    else
+        std.math.clamp(@as(f32, @floatCast(base.x)), 0, width);
+    const y: f32 = if (pos.y < 0 or pos.y > height) pos.y else y: {
+        const shift = self.viewportPixelShift();
+        const content: f32 = @floatCast(self.regionContentY(x, base.y - shift));
+        break :y std.math.clamp(content, 0, height);
+    };
+    return .{ .x = x, .y = y };
 }
 
 /// Scroll to the bottom of the viewport.
 ///
 /// Precondition: the render_state mutex must be held.
 fn scrollToBottom(self: *Surface) !void {
-    if (self.io.terminal.screens.active.viewportIsBottom()) return;
+    // Smooth scrolling can draw the bottom with a sub-row offset. The move
+    // below drops it (Screen.scroll), so skip the move only with no offset.
+    const screen = self.io.terminal.screens.active;
+    if (screen.viewportIsBottom() and screen.viewport_pixel_offset == 0) return;
     self.io.terminal.scrollViewport(.{ .bottom = {} });
     try self.queueRender();
 }
@@ -5146,10 +5637,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             // that GUIs can clean up stale stuff.
             const performed = self.search != null;
 
-            if (self.search) |*s| {
-                s.deinit();
-                self.search = null;
-            }
+            self.endSearch();
 
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
@@ -5176,6 +5664,10 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                         .event_userdata = self,
                     }),
                     .thread = undefined,
+                    .generation = gen: {
+                        self.search_generation +%= 1;
+                        break :gen self.search_generation;
+                    },
                 };
                 const s: *Search = &self.search.?;
                 errdefer s.state.deinit();
@@ -5192,8 +5684,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             // Zero-length text means stop searching.
             if (text.len == 0) {
-                s.deinit();
-                self.search = null;
+                self.endSearch();
                 break :search;
             }
 
@@ -5872,9 +6363,214 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             screen.dirty.selection = true;
             try self.queueRender();
         },
+
+        .start_selection => {
+            self.renderer_state.mutex.lockUncancelable(global.io());
+            defer self.renderer_state.mutex.unlock(global.io());
+
+            if (try self.selectCursorIfNone()) try self.queueRender();
+        },
+
+        .move_selection => |motion| try self.moveSelection(motion, false),
+        .extend_selection => |motion| try self.moveSelection(motion, true),
+        .select_word => |motion| try self.selectWord(motion),
+
+        .collapse_selection => {
+            self.renderer_state.mutex.lockUncancelable(global.io());
+            defer self.renderer_state.mutex.unlock(global.io());
+
+            const screen: *terminal.Screen = self.io.terminal.screens.active;
+            const sel = if (screen.selection) |*sel| sel else return false;
+            sel.startPtr().* = sel.end();
+            screen.dirty.selection = true;
+            try self.queueRender();
+        },
+
+        .flip_selection => {
+            self.renderer_state.mutex.lockUncancelable(global.io());
+            defer self.renderer_state.mutex.unlock(global.io());
+
+            const screen: *terminal.Screen = self.io.terminal.screens.active;
+            const sel = if (screen.selection) |*sel| sel else return false;
+            const anchor = sel.start();
+            sel.startPtr().* = sel.end();
+            sel.endPtr().* = anchor;
+            screen.dirty.selection = true;
+            try self.queueRender();
+        },
+
+        .select_line => {
+            self.renderer_state.mutex.lockUncancelable(global.io());
+            defer self.renderer_state.mutex.unlock(global.io());
+
+            _ = try self.selectCursorIfNone();
+            const screen: *terminal.Screen = self.io.terminal.screens.active;
+            const sel = if (screen.selection) |*sel| sel else return false;
+            sel.expandToLines(screen);
+            self.scrollToSelectionHead(screen, sel);
+            screen.dirty.selection = true;
+            try self.queueRender();
+        },
+
+        .select_line_bounds => {
+            self.renderer_state.mutex.lockUncancelable(global.io());
+            defer self.renderer_state.mutex.unlock(global.io());
+
+            _ = try self.selectCursorIfNone();
+            const screen: *terminal.Screen = self.io.terminal.screens.active;
+            const sel = if (screen.selection) |*sel| sel else return false;
+            sel.expandToLineBounds(screen);
+            self.scrollToSelectionHead(screen, sel);
+            screen.dirty.selection = true;
+            try self.queueRender();
+        },
+
+        .selection_rectangle => |v| {
+            self.renderer_state.mutex.lockUncancelable(global.io());
+            defer self.renderer_state.mutex.unlock(global.io());
+
+            _ = try self.selectCursorIfNone();
+            const screen: *terminal.Screen = self.io.terminal.screens.active;
+            const sel = if (screen.selection) |*sel| sel else return false;
+            const on = v == .on;
+            if (sel.rectangle == on) return false;
+            sel.rectangle = on;
+            screen.dirty.selection = true;
+            try self.queueRender();
+        },
+
+        .clear_selection => {
+            self.renderer_state.mutex.lockUncancelable(global.io());
+            defer self.renderer_state.mutex.unlock(global.io());
+
+            if (self.io.terminal.screens.active.selection == null) return false;
+            try self.setSelection(null);
+            try self.queueRender();
+        },
+
+        .selection_cursor => |v| {
+            self.renderer_state.mutex.lockUncancelable(global.io());
+            defer self.renderer_state.mutex.unlock(global.io());
+
+            const t = &self.io.terminal;
+            const on = v == .on;
+            if (t.flags.selection_cursor == on) return false;
+            t.flags.selection_cursor = on;
+            // The cursor moves between the program's cursor and the head
+            // of the selection. The render state rebuilds on the selection
+            // dirty bit, as it does for any change of the selection.
+            t.screens.active.dirty.selection = true;
+            try self.queueRender();
+        },
     }
 
     return true;
+}
+
+/// Give the active screen a one-cell selection at the terminal cursor if it
+/// has none. Returns true if it made one. The renderer mutex must be held.
+fn selectCursorIfNone(self: *Surface) !bool {
+    const screen: *terminal.Screen = self.io.terminal.screens.active;
+    if (screen.selection != null) return false;
+    const pin = screen.cursor.page_pin.*;
+    try self.setSelection(terminal.Selection.init(pin, pin, false));
+    return true;
+}
+
+/// `move_selection` and `extend_selection`: see `terminal.Selection.move`.
+fn moveSelection(
+    self: *Surface,
+    motion: input.Binding.Action.SelectionMotion,
+    extend: bool,
+) !void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+
+    _ = try self.selectCursorIfNone();
+    const screen: *terminal.Screen = self.io.terminal.screens.active;
+    const sel = if (screen.selection) |*sel| sel else return;
+    sel.move(screen, switch (motion) {
+        .left => .left,
+        .right => .right,
+        .up => .up,
+        .down => .down,
+        .word_next => .word_next,
+        .word_end => .word_end,
+        .word_prev => .word_prev,
+        .next_word_start => .next_word_start,
+        .line_start => .line_start,
+        .line_end => .line_end,
+        .page_up => .page_up,
+        .page_down => .page_down,
+        .half_page_up => .half_page_up,
+        .half_page_down => .half_page_down,
+        .top => .top,
+        .bottom => .bottom,
+    }, extend, self.config.selection_word_chars);
+    self.scrollToSelectionHead(screen, sel);
+    screen.dirty.selection = true;
+    try self.queueRender();
+}
+
+/// `select_word`: see `terminal.Selection.selectWord`.
+fn selectWord(
+    self: *Surface,
+    motion: input.Binding.Action.SelectionWordMotion,
+) !void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+
+    _ = try self.selectCursorIfNone();
+    const screen: *terminal.Screen = self.io.terminal.screens.active;
+    const sel = if (screen.selection) |*sel| sel else return;
+    sel.selectWord(switch (motion) {
+        .next => .next,
+        .end => .end,
+        .prev => .prev,
+    }, self.config.selection_word_chars);
+    self.scrollToSelectionHead(screen, sel);
+    screen.dirty.selection = true;
+    try self.queueRender();
+}
+
+/// Scroll the viewport so the selection head (`end`) is in it, the way
+/// `adjust_selection` follows its end. The renderer mutex must be held.
+///
+/// With `smooth-scroll` on, the move eases: the viewport jumps by rows,
+/// and the content is drawn from where it was (`rowScrollOffset`) for the
+/// renderer to ease home (`decayViewportScroll`), as a wheel move does
+/// under `smooth-scroll-rows`. A page motion of copy mode then scrolls as
+/// Helix scrolls its own region, which is a region scroll that the same
+/// curve animates.
+fn scrollToSelectionHead(
+    self: *Surface,
+    screen: *terminal.Screen,
+    sel: *terminal.Selection,
+) void {
+    const viewport_tl = screen.pages.getTopLeft(.viewport);
+    const viewport_br = screen.pages.getBottomRight(.viewport).?;
+    if (sel.end().isBetween(viewport_tl, viewport_br)) return;
+
+    // A head above the viewport goes to its top row, a head below it to
+    // its bottom row.
+    const target = if (sel.end().before(viewport_tl))
+        sel.end()
+    else
+        sel.end().up(screen.pages.rows - 1) orelse sel.end();
+
+    const drawn = screen.viewport_pixel_offset;
+    const before = screen.pages.scrollbar().offset;
+    screen.scroll(.{ .pin = target });
+    if (!self.config.smooth_scroll) return;
+    const after = screen.pages.scrollbar().offset;
+    screen.viewport_pixel_offset = rowScrollOffset(
+        drawn,
+        before,
+        after,
+        @floatFromInt(self.size.cell.height),
+        screen.pages.rows,
+    );
+    screen.viewport_offset_eases = screen.viewport_pixel_offset != 0;
 }
 
 /// Returns true if performing the given action result in closing
@@ -6751,6 +7447,89 @@ test "queueIo frees allocated writes in readonly mode" {
         .alloc = testing.allocator,
         .data = data,
     } }, .unlocked);
+}
+
+test "window padding: a config update changes the size of an open surface" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var config = try configpkg.Config.default(alloc);
+    defer config.deinit();
+    config.@"window-padding-x" = .{ .top_left = 2, .bottom_right = 4 };
+    config.@"window-padding-y" = .{ .top_left = 0, .bottom_right = 0 };
+
+    // 100x50 cells and the horizontal padding, at 2x.
+    var size: rendererpkg.Size = .{
+        .screen = .{ .width = 1012, .height = 1000 },
+        .cell = .{ .width = 10, .height = 20 },
+        .padding = .{},
+    };
+    {
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        size = derived.paddedSize(size, 144, 144);
+    }
+    try testing.expectEqual(
+        rendererpkg.Padding{ .left = 4, .right = 8 },
+        size.padding,
+    );
+    try testing.expectEqual(
+        rendererpkg.GridSize{ .columns = 100, .rows = 50 },
+        size.grid(),
+    );
+
+    // The same padding gives the same size. `setCellSize` compares the two.
+    {
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        try testing.expectEqual(size, derived.paddedSize(size, 144, 144));
+    }
+
+    // A new padding takes its cells from the open surface.
+    config.@"window-padding-x" = .{ .top_left = 10, .bottom_right = 10 };
+    config.@"window-padding-y" = .{ .top_left = 5, .bottom_right = 5 };
+    {
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        size = derived.paddedSize(size, 144, 144);
+    }
+    try testing.expectEqual(
+        rendererpkg.Padding{ .top = 10, .bottom = 10, .left = 20, .right = 20 },
+        size.padding,
+    );
+    try testing.expectEqual(
+        rendererpkg.GridSize{ .columns = 97, .rows = 49 },
+        size.grid(),
+    );
+
+    // Balance shares what the grid leaves, and a second update keeps it. The
+    // 38px left of the height go to both sides, or below with a capped top.
+    size.screen.height = 1018;
+    config.@"window-padding-y" = .{ .top_left = 10, .bottom_right = 0 };
+    config.@"window-padding-x" = .{ .top_left = 0, .bottom_right = 0 };
+    for ([_]configpkg.Config.WindowPaddingBalance{ .equal, .true }, [_]rendererpkg.Padding{
+        .{ .top = 19, .bottom = 19, .left = 1, .right = 1 },
+        .{ .top = 5, .bottom = 33, .left = 1, .right = 1 },
+    }) |balance, padding| {
+        config.@"window-padding-balance" = balance;
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        size = derived.paddedSize(size, 144, 144);
+        try testing.expectEqual(padding, size.padding);
+        try testing.expectEqual(size, derived.paddedSize(size, 144, 144));
+    }
+
+    // With balance off again, the explicit padding comes back.
+    config.@"window-padding-balance" = .false;
+    {
+        var derived = try DerivedConfig.init(alloc, &config);
+        defer derived.deinit();
+        size = derived.paddedSize(size, 144, 144);
+    }
+    try testing.expectEqual(
+        rendererpkg.Padding{ .top = 20 },
+        size.padding,
+    );
 }
 
 test "Mouse.click_state holds every button" {

@@ -91,8 +91,13 @@ pub fn complete(self: *const Self, sync: bool) void {
     if (presented_frame) |frame| {
         self.renderer.pushFrame(frame);
 
-        // Notify the surface that it should redraw
-        _ = self.renderer.surface_mailbox.push(.redraw, .{ .forever = {} });
+        // Notify the surface that it should redraw. Not forever: on
+        // teardown the app thread that drains this queue joins this thread
+        // (renderer.State.closing).
+        const mailbox = self.renderer.surface_mailbox;
+        _ = mailbox.push(.redraw, .{
+            .abort = &mailbox.surface.renderer_state.closing,
+        });
     }
 
     // Report the health to the renderer.
