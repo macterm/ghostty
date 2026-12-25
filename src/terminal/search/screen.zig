@@ -141,11 +141,17 @@ pub const ScreenSearch = struct {
     const NodeValidator = struct {
         pages: *const PageList,
 
-        /// Where the next scan starts.
+        /// Where the next scan starts, and the screen row of its first row.
         node: ?*PageList.List.Node,
+        top: usize,
 
         fn init(pages: *const PageList) NodeValidator {
-            return .{ .pages = pages, .node = pages.pages.last };
+            const last = pages.pages.last;
+            return .{
+                .pages = pages,
+                .node = last,
+                .top = pages.total_rows - if (last) |node| node.rows() else 0,
+            };
         }
 
         /// True if every page of the highlight is live and unchanged.
@@ -153,39 +159,215 @@ pub const ScreenSearch = struct {
             self: *NodeValidator,
             hl: *const FlattenedHighlight,
         ) bool {
+            return self.highlightTop(hl) != null;
+        }
+
+        /// The screen row of the first row of the page that the highlight
+        /// starts on. Null if a page of the highlight is gone or changed.
+        fn highlightTop(
+            self: *NodeValidator,
+            hl: *const FlattenedHighlight,
+        ) ?usize {
             const chunks = hl.chunks.slice();
             const nodes = chunks.items(.node);
             const serials = chunks.items(.serial);
 
             // Chunks are ordered oldest to newest.
-            var i = nodes.len;
-            while (i > 0) {
-                i -= 1;
-                if (!self.nodeIsValid(nodes[i], serials[i])) return false;
-            }
+            var i = nodes.len - 1;
+            if (!self.seek(nodes[i], serials[i])) return null;
 
             // The next result can start on an older page and still end on the
-            // newest page of this one.
-            self.node = nodes[nodes.len - 1];
-            return true;
+            // newest page of this one, so only a copy goes to the older pages.
+            var older = self.*;
+            while (i > 0) {
+                i -= 1;
+                if (!older.seek(nodes[i], serials[i])) return null;
+            }
+
+            return older.top;
         }
 
-        fn nodeIsValid(
+        /// Go to the page. False if it is gone or changed.
+        fn seek(
             self: *NodeValidator,
             target: *PageList.List.Node,
             serial: u64,
         ) bool {
             if (serial < self.pages.page_serial_epoch) return false;
-
-            var it = self.node;
-            while (it) |node| : (it = node.prev) {
-                if (node != target) continue;
-                if (node.serial != serial) return false;
-                self.node = node;
+            return self.seekOlder(target, serial) orelse {
+                // The page is newer than the last one, or it is gone.
+                var all: NodeValidator = .init(self.pages);
+                if (!(all.seekOlder(target, serial) orelse false)) return false;
+                self.* = all;
                 return true;
+            };
+        }
+
+        /// Seek from the current page to older pages. Null if the page is
+        /// not there.
+        fn seekOlder(
+            self: *NodeValidator,
+            target: *PageList.List.Node,
+            serial: u64,
+        ) ?bool {
+            var top = self.top;
+            var it = self.node;
+            while (it) |node| {
+                if (node == target) {
+                    if (node.serial != serial) return false;
+                    self.node = node;
+                    self.top = top;
+                    return true;
+                }
+                it = node.prev;
+                if (it) |prev| top -= prev.rows();
             }
 
-            return self.pages.nodeIsValid(target, serial);
+            return null;
+        }
+    };
+
+    /// The rows of the matches, for the marks on a scrollbar. Row 0 is the
+    /// oldest row, and the rows count as in `PageList.scrollbar`.
+    pub const MatchRows = struct {
+        /// The number of rows written.
+        len: usize,
+
+        /// The number of rows that the scrollbar covers.
+        total: usize,
+
+        /// The row where the selected match starts.
+        selected: ?usize,
+    };
+
+    /// Get the rows where matches start, in ascending order. If `out` has
+    /// less space than the scrollbar has rows, the rows are split into
+    /// `out.len` steps of the same size, and each step with a match gives
+    /// the row of its newest match.
+    ///
+    /// This doesn't look at each history match: the cost depends on the
+    /// number of pages and on `out.len`. A match on a page that is gone or
+    /// changed since the last feed is left out.
+    ///
+    /// The caller must hold the necessary locks to access the screen state,
+    /// and nothing may change this search during the call.
+    pub fn matchRows(self: *const ScreenSearch, out: []u64) MatchRows {
+        const pages = &self.screen.pages;
+        const total = if (pages.limits.bytes.explicit == 0)
+            pages.rows
+        else
+            pages.total_rows;
+
+        var marks: MatchMarks = .init(
+            out[0..@min(out.len, total)],
+            total,
+            pages.total_rows - total,
+        );
+        var validator: NodeValidator = .init(pages);
+
+        // Look at each active result: there are few, and the ones of one
+        // page aren't always together.
+        for (self.active_results.items) |*hl| {
+            const top = validator.highlightTop(hl) orelse continue;
+            marks.add(top, hl[0..1]);
+        }
+
+        var i: usize = 0;
+        for (self.history_runs.items) |run| {
+            const results = self.history_results.items[i..][0..run.len];
+            i += run.len;
+            const top = validator.highlightTop(&results[0]) orelse continue;
+            marks.add(top, results);
+        }
+
+        return .{
+            .len = marks.finish(),
+            .total = total,
+            .selected = selected: {
+                const m = self.selected orelse break :selected null;
+                const pin = m.highlight.start;
+                if (pin.garbage) break :selected null;
+                const pt = pages.pointFromPin(.screen, pin.*) orelse
+                    break :selected null;
+                break :selected std.math.sub(
+                    usize,
+                    pt.screen.y,
+                    marks.hidden,
+                ) catch null;
+            },
+        };
+    }
+
+    /// Collects the rows for `matchRows`: the newest row of each step.
+    const MatchMarks = struct {
+        /// One item per step.
+        steps: []u64,
+        total: usize,
+
+        /// The rows before the first row of the scrollbar.
+        hidden: usize,
+
+        const none = std.math.maxInt(u64);
+
+        fn init(steps: []u64, total: usize, hidden: usize) MatchMarks {
+            @memset(steps, none);
+            return .{ .steps = steps, .total = total, .hidden = hidden };
+        }
+
+        /// Add results that start on the same page, newest first. `top` is
+        /// the screen row of the first row of the page.
+        fn add(
+            self: *MatchMarks,
+            top: usize,
+            results: []const FlattenedHighlight,
+        ) void {
+            if (self.steps.len == 0) return;
+
+            var rest = results;
+            while (rest.len > 0) {
+                const row = std.math.sub(
+                    usize,
+                    top + startRow(rest[0]),
+                    self.hidden,
+                ) catch return;
+                const step = row * self.steps.len / self.total;
+                const mark = &self.steps[step];
+                if (mark.* == none or mark.* < row) mark.* = row;
+
+                // Skip the other results of this step. A page can have
+                // thousands of them, so this is a binary search.
+                const first = self.hidden + (std.math.divCeil(
+                    usize,
+                    step * self.total,
+                    self.steps.len,
+                ) catch unreachable);
+                if (first <= top) return;
+                rest = rest[std.sort.partitionPoint(
+                    FlattenedHighlight,
+                    rest,
+                    first - top,
+                    isAtOrAfter,
+                )..];
+            }
+        }
+
+        /// Move the rows to the start of the steps. Returns their number.
+        fn finish(self: *MatchMarks) usize {
+            var len: usize = 0;
+            for (self.steps) |row| {
+                if (row == none) continue;
+                self.steps[len] = row;
+                len += 1;
+            }
+            return len;
+        }
+
+        fn startRow(hl: FlattenedHighlight) usize {
+            return hl.chunks.items(.start)[0];
+        }
+
+        fn isAtOrAfter(page_row: usize, hl: FlattenedHighlight) bool {
+            return startRow(hl) >= page_row;
         }
     };
 
@@ -2418,4 +2600,191 @@ test "search prune history results across pages" {
     for (search.history_results.items) |hl| {
         for (hl.chunks.items(.node)) |node| try testing.expect(node != stale);
     }
+}
+
+/// The rows of all matches, one entry per row, by a look at each match.
+fn allMatchRowsForTest(
+    search: *ScreenSearch,
+    alloc: Allocator,
+    rows: *std.ArrayList(u64),
+) !void {
+    const pages = &search.screen.pages;
+    const matches = try search.matches(alloc);
+    defer alloc.free(matches);
+    var i = matches.len;
+    while (i > 0) {
+        i -= 1;
+        const chunk = matches[i].chunks.get(0);
+        if (!pages.nodeIsValid(chunk.node, chunk.serial)) continue;
+        const y = pages.pointFromPin(.screen, matches[i].startPin()).?.screen.y;
+        try rows.append(alloc, y);
+    }
+
+    std.mem.sort(u64, rows.items, {}, std.sort.asc(u64));
+    var len: usize = 0;
+    for (rows.items) |y| {
+        if (len > 0 and rows.items[len - 1] == y) continue;
+        rows.items[len] = y;
+        len += 1;
+    }
+    rows.shrinkRetainingCapacity(len);
+}
+
+/// `matchRows` must give the last row of each step of `all`.
+fn expectMatchRowsForTest(
+    search: *const ScreenSearch,
+    alloc: Allocator,
+    all: []const u64,
+    steps: usize,
+) !void {
+    const out = try alloc.alloc(u64, steps);
+    defer alloc.free(out);
+    const result = search.matchRows(out);
+    const total = search.screen.pages.total_rows;
+    try testing.expectEqual(total, result.total);
+    if (steps == 0) return testing.expectEqual(0, result.len);
+
+    var len: usize = 0;
+    for (all, 0..) |row, i| {
+        const last = i + 1 == all.len or
+            (steps < total and row * steps / total != all[i + 1] * steps / total);
+        if (steps >= total or last) {
+            try testing.expect(len < result.len);
+            try testing.expectEqual(row, out[len]);
+            len += 1;
+        }
+    }
+    try testing.expectEqual(len, result.len);
+}
+
+test "search match rows" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 5,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    const list: *PageList = &t.screens.active.pages;
+
+    // Rows with two matches, one match and no match, with a long part of
+    // the scrollback with none, and a match in the active area.
+    var s = t.vtStream();
+    defer s.deinit();
+    var n: usize = 0;
+    while (list.totalPages() < 6) : (n += 1) {
+        if (list.totalPages() == 3) {
+            s.nextSlice("\r\n");
+        } else switch (n % 7) {
+            0 => s.nextSlice("ab ab\r\n"),
+            3 => s.nextSlice("ab\r\n"),
+            else => s.nextSlice("\r\n"),
+        }
+    }
+    s.nextSlice("ab\r\n");
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "ab");
+    defer search.deinit();
+    try search.searchAll();
+
+    var all: std.ArrayList(u64) = .empty;
+    defer all.deinit(alloc);
+    try allMatchRowsForTest(&search, alloc, &all);
+    try testing.expect(all.items.len > 100);
+
+    const total = list.total_rows;
+    for ([_]usize{ 0, 1, 2, 3, 97, 500, total - 1, total, total + 9 }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+
+    // The selected match.
+    var none: [0]u64 = undefined;
+    try testing.expectEqual(null, search.matchRows(&none).selected);
+    for ([_]ScreenSearch.Select{ .next, .next, .next, .prev, .prev, .prev }) |to| {
+        _ = try search.select(to);
+        const pin = search.selectedMatch().?.startPin();
+        try testing.expectEqual(
+            list.pointFromPin(.screen, pin).?.screen.y,
+            search.matchRows(&none).selected.?,
+        );
+    }
+    // The selection went past the newest match, to the oldest one.
+    try testing.expectEqual(all.items[0], search.matchRows(&none).selected.?);
+
+    // A stale page before the prune: its matches are left out, and the rows
+    // of the other pages stay.
+    list.invalidateNodeLayout(list.pages.first.?.next.?);
+    const before = all.items.len;
+    all.clearRetainingCapacity();
+    try allMatchRowsForTest(&search, alloc, &all);
+    try testing.expect(all.items.len < before);
+    for ([_]usize{ 1, 97, 500, total }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+
+    // The oldest page is gone: all rows move up.
+    list.eraseHistory(.{ .history = .{ .y = list.pages.first.?.rows() - 1 } });
+    try testing.expect(list.total_rows < total);
+    all.clearRetainingCapacity();
+    try allMatchRowsForTest(&search, alloc, &all);
+    for ([_]usize{ 1, 97, 500, list.total_rows }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+}
+
+test "search match rows across pages" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 2,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    const list: *PageList = &t.screens.active.pages;
+
+    var s = t.vtStream();
+    defer s.deinit();
+    while (list.totalPages() < 4) s.nextSlice("abcdefg");
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "abcdefg");
+    defer search.deinit();
+    try search.searchAll();
+
+    // The active area is on two pages here. The marks must not depend on the
+    // order of the active results.
+    try testing.expect(list.getTopLeft(.active).node != list.pages.last.?);
+    var all: std.ArrayList(u64) = .empty;
+    defer all.deinit(alloc);
+    try allMatchRowsForTest(&search, alloc, &all);
+    for ([_]usize{ 10, list.total_rows }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+}
+
+test "search match rows without scrollback" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = 0,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    for (0..20) |_| s.nextSlice("ab\r\n");
+    s.nextSlice("x\r\nab");
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "ab");
+    defer search.deinit();
+    try search.searchAll();
+
+    // The rows count from the top of the active area, as the scrollbar does.
+    var out: [8]u64 = undefined;
+    const result = search.matchRows(&out);
+    try testing.expectEqual(3, result.total);
+    try testing.expectEqualSlices(u64, &.{ 0, 2 }, out[0..result.len]);
 }

@@ -72,6 +72,14 @@ refresh_active: bool = false,
 /// started (a needle is given).
 search: ?TerminalSearch = null,
 
+/// Held by the search thread while it changes `search`, so that another
+/// thread can read the results (`matchRows`). The search thread also ticks
+/// without the terminal mutex, so that mutex is not enough.
+///
+/// A thread that takes both takes this one first: then a reader waits for a
+/// tick, which can take some milliseconds, without the terminal mutex.
+search_mutex: TurnMutex = .{},
+
 /// The last-notified values used to diff search state into events.
 notify_state: NotifyState = .{},
 
@@ -128,6 +136,21 @@ pub fn deinit(self: *Thread) void {
         defer self.opts.mutex.unlock(global.io());
         s.deinit(self.opts.terminal);
     }
+}
+
+/// The rows of the matches on the active screen (`ScreenSearch.matchRows`).
+/// Null if there is no search yet.
+///
+/// Any thread can call this until the search thread is stopped. The caller
+/// must not hold the terminal mutex.
+pub fn matchRows(self: *Thread, out: []u64) ?ScreenSearch.MatchRows {
+    self.search_mutex.lock(global.io());
+    defer self.search_mutex.unlock(global.io());
+    const s = if (self.search) |*s| s else return null;
+
+    self.opts.mutex.lockUncancelable(global.io());
+    defer self.opts.mutex.unlock(global.io());
+    return s.matchRows(self.opts.terminal, out);
 }
 
 /// The main entrypoint for the thread.
@@ -214,19 +237,20 @@ fn threadMain_(self: *Thread) !void {
 
         // Tick the search. This will trigger any event callbacks, lock
         // for data loading, etc.
-        switch (s.tick()) {
+        const tick = tick: {
+            self.search_mutex.lock(global.io());
+            defer self.search_mutex.unlock(global.io());
+            break :tick s.tick();
+        };
+        switch (tick) {
             // We're complete now when we were not before. Notify!
             .complete => {},
 
             // Forward progress was made.
             .progress => {},
 
-            // All searches are blocked. Let's grab the lock and feed data.
-            .blocked => {
-                self.opts.mutex.lockUncancelable(global.io());
-                defer self.opts.mutex.unlock(global.io());
-                self.feedLocked(s);
-            },
+            // All searches are blocked. Let's feed data.
+            .blocked => self.feed(s),
         }
 
         // We have an active search, so we only want to process messages
@@ -238,10 +262,14 @@ fn threadMain_(self: *Thread) !void {
     }
 }
 
-/// Feed the search from the terminal state. The terminal mutex must
-/// be held by the caller.
-fn feedLocked(self: *Thread, s: *TerminalSearch) void {
+/// Feed the search from the terminal state. This takes the search mutex
+/// and the terminal mutex.
+fn feed(self: *Thread, s: *TerminalSearch) void {
     const t = self.opts.terminal;
+    self.search_mutex.lock(global.io());
+    defer self.search_mutex.unlock(global.io());
+    self.opts.mutex.lockUncancelable(global.io());
+    defer self.opts.mutex.unlock(global.io());
 
     // See the `search_viewport_dirty` flag on the terminal to know
     // what exactly this is for. But, if this is set, we know the renderer
@@ -270,6 +298,8 @@ fn drainMailbox(self: *Thread) !void {
 fn select(self: *Thread, sel: ScreenSearch.Select) !void {
     const s = if (self.search) |*s| s else return;
 
+    self.search_mutex.lock(global.io());
+    defer self.search_mutex.unlock(global.io());
     self.opts.mutex.lockUncancelable(global.io());
     defer self.opts.mutex.unlock(global.io());
 
@@ -291,11 +321,13 @@ fn changeNeedle(self: *Thread, needle: []const u8) !void {
         if (std.ascii.eqlIgnoreCase(s.needle(), needle)) return;
 
         {
+            self.search_mutex.lock(global.io());
+            defer self.search_mutex.unlock(global.io());
             self.opts.mutex.lockUncancelable(global.io());
             defer self.opts.mutex.unlock(global.io());
             s.deinit(self.opts.terminal);
+            self.search = null;
         }
-        self.search = null;
         self.notify_state = .{};
 
         // When the search changes then we need to emit that it stopped.
@@ -319,13 +351,15 @@ fn changeNeedle(self: *Thread, needle: []const u8) !void {
     if (needle.len == 0) return;
 
     // Setup our search state.
-    self.search = try .init(self.alloc, needle);
+    {
+        self.search_mutex.lock(global.io());
+        defer self.search_mutex.unlock(global.io());
+        self.search = try .init(self.alloc, needle);
+    }
     self.notify_state = .{};
 
-    // We need to grab the terminal lock and do an initial feed.
-    self.opts.mutex.lockUncancelable(global.io());
-    defer self.opts.mutex.unlock(global.io());
-    self.feedLocked(&self.search.?);
+    // Do an initial feed.
+    self.feed(&self.search.?);
 }
 
 /// Notify about any changes to the search state by diffing against
@@ -484,11 +518,7 @@ fn refreshCallback(
     };
 
     // Run our feed if we have a search active.
-    if (self.search) |*s| {
-        self.opts.mutex.lockUncancelable(global.io());
-        defer self.opts.mutex.unlock(global.io());
-        self.feedLocked(s);
-    }
+    if (self.search) |*s| self.feed(s);
 
     // Only continue if we're still active
     if (self.refresh_active) self.refresh.run(
@@ -502,6 +532,25 @@ fn refreshCallback(
 
     return .disarm;
 }
+
+/// A mutex that a thread can't take again before a thread that waits for it.
+/// The search thread takes its mutex again right after each tick, so with a
+/// plain mutex a reader could wait for the whole search.
+pub const TurnMutex = struct {
+    /// Held only to wait for `mutex`.
+    turn: Mutex = .init,
+    mutex: Mutex = .init,
+
+    pub fn lock(self: *TurnMutex, io: std.Io) void {
+        self.turn.lockUncancelable(io);
+        defer self.turn.unlock(io);
+        self.mutex.lockUncancelable(io);
+    }
+
+    pub fn unlock(self: *TurnMutex, io: std.Io) void {
+        self.mutex.unlock(io);
+    }
+};
 
 pub const Options = struct {
     /// Mutex that must be held while reading/writing the terminal.
@@ -669,6 +718,12 @@ test {
 
     // 1 total matches
     try testing.expectEqual(1, ud.total);
+    {
+        var rows: [4]u64 = undefined;
+        const result = thread.matchRows(&rows).?;
+        try testing.expectEqual(1, result.len);
+        try testing.expectEqual(0, rows[0]);
+    }
     try testing.expectEqual(1, ud.viewport.len);
     {
         const sel = ud.viewport[0].untracked();

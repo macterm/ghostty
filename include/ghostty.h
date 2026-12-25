@@ -471,6 +471,16 @@ typedef struct {
   uintptr_t text_len;
 } ghostty_text_s;
 
+// The result of ghostty_surface_search_rows.
+typedef struct {
+  // The number of rows written.
+  uintptr_t len;
+  // The number of rows of the scrollbar, as in ghostty_action_scrollbar_s.
+  uint64_t total;
+  // The row where the selected match starts, or -1.
+  int64_t selected;
+} ghostty_search_rows_s;
+
 typedef enum {
   GHOSTTY_POINT_ACTIVE,
   GHOSTTY_POINT_VIEWPORT,
@@ -1391,6 +1401,27 @@ GHOSTTY_API bool ghostty_surface_read_text(ghostty_surface_t,
                                               ghostty_selection_s,
                                               ghostty_text_s*);
 GHOSTTY_API void ghostty_surface_free_text(ghostty_surface_t, ghostty_text_s*);
+// Write the rows where the matches of the current search start, for the marks
+// on a scrollbar. Row 0 is the oldest row, and the rows are in ascending
+// order. The scrollbar is split into rows_len steps of the same size, and
+// each step with a match gives one row. If there is a space for each row of
+// the scrollbar, this gives every row with a match.
+//
+// Returns false, and writes nothing, if there is no search yet. While the
+// search runs, or after new output, the rows are of the matches found so
+// far, and after a change of the needle they can be of the old needle for a
+// moment. Read them again after each GHOSTTY_ACTION_SEARCH_TOTAL.
+//
+// This holds the terminal lock one time. The cost depends on the pages of the
+// scrollback and on rows_len, and almost not on the number of matches: about
+// 0.2 ms for 1,000,000 rows with a match each and a rows_len of 500 (M-series
+// Mac). While the search runs, the call first waits for the current step of
+// the search thread, some milliseconds, without the terminal lock. Call this
+// on the main thread.
+GHOSTTY_API bool ghostty_surface_search_rows(ghostty_surface_t,
+                                             uint64_t* rows,
+                                             uintptr_t rows_len,
+                                             ghostty_search_rows_s*);
 
 #ifdef __APPLE__
 GHOSTTY_API void ghostty_surface_set_display_id(ghostty_surface_t, uint32_t);

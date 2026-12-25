@@ -396,6 +396,22 @@ pub const TerminalSearch = struct {
         return self.viewport_matches.items;
     }
 
+    /// The rows of the matches on the active screen. See
+    /// `ScreenSearch.matchRows`. Null if there is no search of the screen
+    /// that is active now: the next `feed` starts it.
+    ///
+    /// Like `feed`, this reads the terminal.
+    pub fn matchRows(
+        self: *const TerminalSearch,
+        t: *const Terminal,
+        out: []u64,
+    ) ?ScreenSearch.MatchRows {
+        const key = t.screens.active_key;
+        const search = self.screens.getPtrConst(key) orelse return null;
+        if (!self.screenIsValid(&t.screens, key, search)) return null;
+        return search.matchRows(out);
+    }
+
     fn clearViewportMatches(self: *TerminalSearch) void {
         for (self.viewport_matches.items) |*hl| hl.deinit(self.alloc);
         self.viewport_matches.clearRetainingCapacity();

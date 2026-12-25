@@ -1,0 +1,767 @@
+From a7a71ee484f0d3402c3a48a490a4cbb945fc3f59 Mon Sep 17 00:00:00 2001
+From: Ethan Lee <ethantlee21@gmail.com>
+Date: Sat, 26 Dec 2026 01:06:58 +0900
+Subject: [PATCH] search: give the rows of the matches, so that a scrollbar can
+ mark them on a very long scrollback
+
+The apprt gets the count of the matches, not their rows. To draw marks, it had
+to read the whole scrollback in one hold of the terminal lock and search it
+again.
+
+ghostty_surface_search_rows gives the rows from the results that the search
+has. The caller chooses the number of steps of its scrollbar, and each step
+with a match gives one row. A binary search in each run of history results
+skips the other matches of a step, so the cost depends on the pages and the
+steps, and not on the matches.
+
+The search thread changes its results in a tick without the terminal lock, so
+the results have a mutex of their own. A reader takes it before the terminal
+lock: it waits for a tick, but the terminal does not.
+---
+ include/ghostty.h                |  31 +++
+ src/apprt/embedded.zig           |  25 ++
+ src/terminal/search/Thread.zig   |  97 ++++++--
+ src/terminal/search/screen.zig   | 399 +++++++++++++++++++++++++++++--
+ src/terminal/search/terminal.zig |  16 ++
+ 5 files changed, 532 insertions(+), 36 deletions(-)
+
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 1df924d05..d64b5051c 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -471,6 +471,16 @@ typedef struct {
+   uintptr_t text_len;
+ } ghostty_text_s;
+ 
++// The result of ghostty_surface_search_rows.
++typedef struct {
++  // The number of rows written.
++  uintptr_t len;
++  // The number of rows of the scrollbar, as in ghostty_action_scrollbar_s.
++  uint64_t total;
++  // The row where the selected match starts, or -1.
++  int64_t selected;
++} ghostty_search_rows_s;
++
+ typedef enum {
+   GHOSTTY_POINT_ACTIVE,
+   GHOSTTY_POINT_VIEWPORT,
+@@ -1391,6 +1401,27 @@ GHOSTTY_API bool ghostty_surface_read_text(ghostty_surface_t,
+                                               ghostty_selection_s,
+                                               ghostty_text_s*);
+ GHOSTTY_API void ghostty_surface_free_text(ghostty_surface_t, ghostty_text_s*);
++// Write the rows where the matches of the current search start, for the marks
++// on a scrollbar. Row 0 is the oldest row, and the rows are in ascending
++// order. The scrollbar is split into rows_len steps of the same size, and
++// each step with a match gives one row. If there is a space for each row of
++// the scrollbar, this gives every row with a match.
++//
++// Returns false, and writes nothing, if there is no search yet. While the
++// search runs, or after new output, the rows are of the matches found so
++// far, and after a change of the needle they can be of the old needle for a
++// moment. Read them again after each GHOSTTY_ACTION_SEARCH_TOTAL.
++//
++// This holds the terminal lock one time. The cost depends on the pages of the
++// scrollback and on rows_len, and almost not on the number of matches: about
++// 0.2 ms for 1,000,000 rows with a match each and a rows_len of 500 (M-series
++// Mac). While the search runs, the call first waits for the current step of
++// the search thread, some milliseconds, without the terminal lock. Call this
++// on the main thread.
++GHOSTTY_API bool ghostty_surface_search_rows(ghostty_surface_t,
++                                             uint64_t* rows,
++                                             uintptr_t rows_len,
++                                             ghostty_search_rows_s*);
+ 
+ #ifdef __APPLE__
+ GHOSTTY_API void ghostty_surface_set_display_id(ghostty_surface_t, uint32_t);
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 84b71f41e..fef40edac 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -2342,6 +2342,31 @@ pub const CAPI = struct {
+         ptr.deinit();
+     }
+ 
++    /// ghostty_search_rows_s
++    const SearchRows = extern struct {
++        len: usize,
++        total: u64,
++        selected: i64,
++    };
++
++    /// The rows of the search matches. See the comment in ghostty.h.
++    export fn ghostty_surface_search_rows(
++        surface: *Surface,
++        rows: [*]u64,
++        rows_len: usize,
++        result: *SearchRows,
++    ) bool {
++        const core_surface = &surface.core_surface;
++        const search = if (core_surface.search) |*s| s else return false;
++        const v = search.state.matchRows(rows[0..rows_len]) orelse return false;
++        result.* = .{
++            .len = v.len,
++            .total = v.total,
++            .selected = if (v.selected) |row| @intCast(row) else -1,
++        };
++        return true;
++    }
++
+     /// Tell the surface that it needs to schedule a render
+     export fn ghostty_surface_refresh(surface: *Surface) void {
+         surface.refresh();
+diff --git a/src/terminal/search/Thread.zig b/src/terminal/search/Thread.zig
+index 7b4210678..3e499ecc2 100644
+--- a/src/terminal/search/Thread.zig
++++ b/src/terminal/search/Thread.zig
+@@ -72,6 +72,14 @@ refresh_active: bool = false,
+ /// started (a needle is given).
+ search: ?TerminalSearch = null,
+ 
++/// Held by the search thread while it changes `search`, so that another
++/// thread can read the results (`matchRows`). The search thread also ticks
++/// without the terminal mutex, so that mutex is not enough.
++///
++/// A thread that takes both takes this one first: then a reader waits for a
++/// tick, which can take some milliseconds, without the terminal mutex.
++search_mutex: TurnMutex = .{},
++
+ /// The last-notified values used to diff search state into events.
+ notify_state: NotifyState = .{},
+ 
+@@ -130,6 +138,21 @@ pub fn deinit(self: *Thread) void {
+     }
+ }
+ 
++/// The rows of the matches on the active screen (`ScreenSearch.matchRows`).
++/// Null if there is no search yet.
++///
++/// Any thread can call this until the search thread is stopped. The caller
++/// must not hold the terminal mutex.
++pub fn matchRows(self: *Thread, out: []u64) ?ScreenSearch.MatchRows {
++    self.search_mutex.lock(global.io());
++    defer self.search_mutex.unlock(global.io());
++    const s = if (self.search) |*s| s else return null;
++
++    self.opts.mutex.lockUncancelable(global.io());
++    defer self.opts.mutex.unlock(global.io());
++    return s.matchRows(self.opts.terminal, out);
++}
++
+ /// The main entrypoint for the thread.
+ pub fn threadMain(self: *Thread) void {
+     // Call child function so we can use errors...
+@@ -214,19 +237,20 @@ fn threadMain_(self: *Thread) !void {
+ 
+         // Tick the search. This will trigger any event callbacks, lock
+         // for data loading, etc.
+-        switch (s.tick()) {
++        const tick = tick: {
++            self.search_mutex.lock(global.io());
++            defer self.search_mutex.unlock(global.io());
++            break :tick s.tick();
++        };
++        switch (tick) {
+             // We're complete now when we were not before. Notify!
+             .complete => {},
+ 
+             // Forward progress was made.
+             .progress => {},
+ 
+-            // All searches are blocked. Let's grab the lock and feed data.
+-            .blocked => {
+-                self.opts.mutex.lockUncancelable(global.io());
+-                defer self.opts.mutex.unlock(global.io());
+-                self.feedLocked(s);
+-            },
++            // All searches are blocked. Let's feed data.
++            .blocked => self.feed(s),
+         }
+ 
+         // We have an active search, so we only want to process messages
+@@ -238,10 +262,14 @@ fn threadMain_(self: *Thread) !void {
+     }
+ }
+ 
+-/// Feed the search from the terminal state. The terminal mutex must
+-/// be held by the caller.
+-fn feedLocked(self: *Thread, s: *TerminalSearch) void {
++/// Feed the search from the terminal state. This takes the search mutex
++/// and the terminal mutex.
++fn feed(self: *Thread, s: *TerminalSearch) void {
+     const t = self.opts.terminal;
++    self.search_mutex.lock(global.io());
++    defer self.search_mutex.unlock(global.io());
++    self.opts.mutex.lockUncancelable(global.io());
++    defer self.opts.mutex.unlock(global.io());
+ 
+     // See the `search_viewport_dirty` flag on the terminal to know
+     // what exactly this is for. But, if this is set, we know the renderer
+@@ -270,6 +298,8 @@ fn drainMailbox(self: *Thread) !void {
+ fn select(self: *Thread, sel: ScreenSearch.Select) !void {
+     const s = if (self.search) |*s| s else return;
+ 
++    self.search_mutex.lock(global.io());
++    defer self.search_mutex.unlock(global.io());
+     self.opts.mutex.lockUncancelable(global.io());
+     defer self.opts.mutex.unlock(global.io());
+ 
+@@ -291,11 +321,13 @@ fn changeNeedle(self: *Thread, needle: []const u8) !void {
+         if (std.ascii.eqlIgnoreCase(s.needle(), needle)) return;
+ 
+         {
++            self.search_mutex.lock(global.io());
++            defer self.search_mutex.unlock(global.io());
+             self.opts.mutex.lockUncancelable(global.io());
+             defer self.opts.mutex.unlock(global.io());
+             s.deinit(self.opts.terminal);
++            self.search = null;
+         }
+-        self.search = null;
+         self.notify_state = .{};
+ 
+         // When the search changes then we need to emit that it stopped.
+@@ -319,13 +351,15 @@ fn changeNeedle(self: *Thread, needle: []const u8) !void {
+     if (needle.len == 0) return;
+ 
+     // Setup our search state.
+-    self.search = try .init(self.alloc, needle);
++    {
++        self.search_mutex.lock(global.io());
++        defer self.search_mutex.unlock(global.io());
++        self.search = try .init(self.alloc, needle);
++    }
+     self.notify_state = .{};
+ 
+-    // We need to grab the terminal lock and do an initial feed.
+-    self.opts.mutex.lockUncancelable(global.io());
+-    defer self.opts.mutex.unlock(global.io());
+-    self.feedLocked(&self.search.?);
++    // Do an initial feed.
++    self.feed(&self.search.?);
+ }
+ 
+ /// Notify about any changes to the search state by diffing against
+@@ -484,11 +518,7 @@ fn refreshCallback(
+     };
+ 
+     // Run our feed if we have a search active.
+-    if (self.search) |*s| {
+-        self.opts.mutex.lockUncancelable(global.io());
+-        defer self.opts.mutex.unlock(global.io());
+-        self.feedLocked(s);
+-    }
++    if (self.search) |*s| self.feed(s);
+ 
+     // Only continue if we're still active
+     if (self.refresh_active) self.refresh.run(
+@@ -503,6 +533,25 @@ fn refreshCallback(
+     return .disarm;
+ }
+ 
++/// A mutex that a thread can't take again before a thread that waits for it.
++/// The search thread takes its mutex again right after each tick, so with a
++/// plain mutex a reader could wait for the whole search.
++pub const TurnMutex = struct {
++    /// Held only to wait for `mutex`.
++    turn: Mutex = .init,
++    mutex: Mutex = .init,
++
++    pub fn lock(self: *TurnMutex, io: std.Io) void {
++        self.turn.lockUncancelable(io);
++        defer self.turn.unlock(io);
++        self.mutex.lockUncancelable(io);
++    }
++
++    pub fn unlock(self: *TurnMutex, io: std.Io) void {
++        self.mutex.unlock(io);
++    }
++};
++
+ pub const Options = struct {
+     /// Mutex that must be held while reading/writing the terminal.
+     mutex: *Mutex,
+@@ -669,6 +718,12 @@ test {
+ 
+     // 1 total matches
+     try testing.expectEqual(1, ud.total);
++    {
++        var rows: [4]u64 = undefined;
++        const result = thread.matchRows(&rows).?;
++        try testing.expectEqual(1, result.len);
++        try testing.expectEqual(0, rows[0]);
++    }
+     try testing.expectEqual(1, ud.viewport.len);
+     {
+         const sel = ud.viewport[0].untracked();
+diff --git a/src/terminal/search/screen.zig b/src/terminal/search/screen.zig
+index ce0a8068d..73482683f 100644
+--- a/src/terminal/search/screen.zig
++++ b/src/terminal/search/screen.zig
+@@ -141,11 +141,17 @@ pub const ScreenSearch = struct {
+     const NodeValidator = struct {
+         pages: *const PageList,
+ 
+-        /// Where the next scan starts.
++        /// Where the next scan starts, and the screen row of its first row.
+         node: ?*PageList.List.Node,
++        top: usize,
+ 
+         fn init(pages: *const PageList) NodeValidator {
+-            return .{ .pages = pages, .node = pages.pages.last };
++            const last = pages.pages.last;
++            return .{
++                .pages = pages,
++                .node = last,
++                .top = pages.total_rows - if (last) |node| node.rows() else 0,
++            };
+         }
+ 
+         /// True if every page of the highlight is live and unchanged.
+@@ -153,39 +159,215 @@ pub const ScreenSearch = struct {
+             self: *NodeValidator,
+             hl: *const FlattenedHighlight,
+         ) bool {
++            return self.highlightTop(hl) != null;
++        }
++
++        /// The screen row of the first row of the page that the highlight
++        /// starts on. Null if a page of the highlight is gone or changed.
++        fn highlightTop(
++            self: *NodeValidator,
++            hl: *const FlattenedHighlight,
++        ) ?usize {
+             const chunks = hl.chunks.slice();
+             const nodes = chunks.items(.node);
+             const serials = chunks.items(.serial);
+ 
+             // Chunks are ordered oldest to newest.
+-            var i = nodes.len;
++            var i = nodes.len - 1;
++            if (!self.seek(nodes[i], serials[i])) return null;
++
++            // The next result can start on an older page and still end on the
++            // newest page of this one, so only a copy goes to the older pages.
++            var older = self.*;
+             while (i > 0) {
+                 i -= 1;
+-                if (!self.nodeIsValid(nodes[i], serials[i])) return false;
++                if (!older.seek(nodes[i], serials[i])) return null;
+             }
+ 
+-            // The next result can start on an older page and still end on the
+-            // newest page of this one.
+-            self.node = nodes[nodes.len - 1];
+-            return true;
++            return older.top;
+         }
+ 
+-        fn nodeIsValid(
++        /// Go to the page. False if it is gone or changed.
++        fn seek(
+             self: *NodeValidator,
+             target: *PageList.List.Node,
+             serial: u64,
+         ) bool {
+             if (serial < self.pages.page_serial_epoch) return false;
++            return self.seekOlder(target, serial) orelse {
++                // The page is newer than the last one, or it is gone.
++                var all: NodeValidator = .init(self.pages);
++                if (!(all.seekOlder(target, serial) orelse false)) return false;
++                self.* = all;
++                return true;
++            };
++        }
+ 
++        /// Seek from the current page to older pages. Null if the page is
++        /// not there.
++        fn seekOlder(
++            self: *NodeValidator,
++            target: *PageList.List.Node,
++            serial: u64,
++        ) ?bool {
++            var top = self.top;
+             var it = self.node;
+-            while (it) |node| : (it = node.prev) {
+-                if (node != target) continue;
+-                if (node.serial != serial) return false;
+-                self.node = node;
+-                return true;
++            while (it) |node| {
++                if (node == target) {
++                    if (node.serial != serial) return false;
++                    self.node = node;
++                    self.top = top;
++                    return true;
++                }
++                it = node.prev;
++                if (it) |prev| top -= prev.rows();
+             }
+ 
+-            return self.pages.nodeIsValid(target, serial);
++            return null;
++        }
++    };
++
++    /// The rows of the matches, for the marks on a scrollbar. Row 0 is the
++    /// oldest row, and the rows count as in `PageList.scrollbar`.
++    pub const MatchRows = struct {
++        /// The number of rows written.
++        len: usize,
++
++        /// The number of rows that the scrollbar covers.
++        total: usize,
++
++        /// The row where the selected match starts.
++        selected: ?usize,
++    };
++
++    /// Get the rows where matches start, in ascending order. If `out` has
++    /// less space than the scrollbar has rows, the rows are split into
++    /// `out.len` steps of the same size, and each step with a match gives
++    /// the row of its newest match.
++    ///
++    /// This doesn't look at each history match: the cost depends on the
++    /// number of pages and on `out.len`. A match on a page that is gone or
++    /// changed since the last feed is left out.
++    ///
++    /// The caller must hold the necessary locks to access the screen state,
++    /// and nothing may change this search during the call.
++    pub fn matchRows(self: *const ScreenSearch, out: []u64) MatchRows {
++        const pages = &self.screen.pages;
++        const total = if (pages.limits.bytes.explicit == 0)
++            pages.rows
++        else
++            pages.total_rows;
++
++        var marks: MatchMarks = .init(
++            out[0..@min(out.len, total)],
++            total,
++            pages.total_rows - total,
++        );
++        var validator: NodeValidator = .init(pages);
++
++        // Look at each active result: there are few, and the ones of one
++        // page aren't always together.
++        for (self.active_results.items) |*hl| {
++            const top = validator.highlightTop(hl) orelse continue;
++            marks.add(top, hl[0..1]);
++        }
++
++        var i: usize = 0;
++        for (self.history_runs.items) |run| {
++            const results = self.history_results.items[i..][0..run.len];
++            i += run.len;
++            const top = validator.highlightTop(&results[0]) orelse continue;
++            marks.add(top, results);
++        }
++
++        return .{
++            .len = marks.finish(),
++            .total = total,
++            .selected = selected: {
++                const m = self.selected orelse break :selected null;
++                const pin = m.highlight.start;
++                if (pin.garbage) break :selected null;
++                const pt = pages.pointFromPin(.screen, pin.*) orelse
++                    break :selected null;
++                break :selected std.math.sub(
++                    usize,
++                    pt.screen.y,
++                    marks.hidden,
++                ) catch null;
++            },
++        };
++    }
++
++    /// Collects the rows for `matchRows`: the newest row of each step.
++    const MatchMarks = struct {
++        /// One item per step.
++        steps: []u64,
++        total: usize,
++
++        /// The rows before the first row of the scrollbar.
++        hidden: usize,
++
++        const none = std.math.maxInt(u64);
++
++        fn init(steps: []u64, total: usize, hidden: usize) MatchMarks {
++            @memset(steps, none);
++            return .{ .steps = steps, .total = total, .hidden = hidden };
++        }
++
++        /// Add results that start on the same page, newest first. `top` is
++        /// the screen row of the first row of the page.
++        fn add(
++            self: *MatchMarks,
++            top: usize,
++            results: []const FlattenedHighlight,
++        ) void {
++            if (self.steps.len == 0) return;
++
++            var rest = results;
++            while (rest.len > 0) {
++                const row = std.math.sub(
++                    usize,
++                    top + startRow(rest[0]),
++                    self.hidden,
++                ) catch return;
++                const step = row * self.steps.len / self.total;
++                const mark = &self.steps[step];
++                if (mark.* == none or mark.* < row) mark.* = row;
++
++                // Skip the other results of this step. A page can have
++                // thousands of them, so this is a binary search.
++                const first = self.hidden + (std.math.divCeil(
++                    usize,
++                    step * self.total,
++                    self.steps.len,
++                ) catch unreachable);
++                if (first <= top) return;
++                rest = rest[std.sort.partitionPoint(
++                    FlattenedHighlight,
++                    rest,
++                    first - top,
++                    isAtOrAfter,
++                )..];
++            }
++        }
++
++        /// Move the rows to the start of the steps. Returns their number.
++        fn finish(self: *MatchMarks) usize {
++            var len: usize = 0;
++            for (self.steps) |row| {
++                if (row == none) continue;
++                self.steps[len] = row;
++                len += 1;
++            }
++            return len;
++        }
++
++        fn startRow(hl: FlattenedHighlight) usize {
++            return hl.chunks.items(.start)[0];
++        }
++
++        fn isAtOrAfter(page_row: usize, hl: FlattenedHighlight) bool {
++            return startRow(hl) >= page_row;
+         }
+     };
+ 
+@@ -2419,3 +2601,190 @@ test "search prune history results across pages" {
+         for (hl.chunks.items(.node)) |node| try testing.expect(node != stale);
+     }
+ }
++
++/// The rows of all matches, one entry per row, by a look at each match.
++fn allMatchRowsForTest(
++    search: *ScreenSearch,
++    alloc: Allocator,
++    rows: *std.ArrayList(u64),
++) !void {
++    const pages = &search.screen.pages;
++    const matches = try search.matches(alloc);
++    defer alloc.free(matches);
++    var i = matches.len;
++    while (i > 0) {
++        i -= 1;
++        const chunk = matches[i].chunks.get(0);
++        if (!pages.nodeIsValid(chunk.node, chunk.serial)) continue;
++        const y = pages.pointFromPin(.screen, matches[i].startPin()).?.screen.y;
++        try rows.append(alloc, y);
++    }
++
++    std.mem.sort(u64, rows.items, {}, std.sort.asc(u64));
++    var len: usize = 0;
++    for (rows.items) |y| {
++        if (len > 0 and rows.items[len - 1] == y) continue;
++        rows.items[len] = y;
++        len += 1;
++    }
++    rows.shrinkRetainingCapacity(len);
++}
++
++/// `matchRows` must give the last row of each step of `all`.
++fn expectMatchRowsForTest(
++    search: *const ScreenSearch,
++    alloc: Allocator,
++    all: []const u64,
++    steps: usize,
++) !void {
++    const out = try alloc.alloc(u64, steps);
++    defer alloc.free(out);
++    const result = search.matchRows(out);
++    const total = search.screen.pages.total_rows;
++    try testing.expectEqual(total, result.total);
++    if (steps == 0) return testing.expectEqual(0, result.len);
++
++    var len: usize = 0;
++    for (all, 0..) |row, i| {
++        const last = i + 1 == all.len or
++            (steps < total and row * steps / total != all[i + 1] * steps / total);
++        if (steps >= total or last) {
++            try testing.expect(len < result.len);
++            try testing.expectEqual(row, out[len]);
++            len += 1;
++        }
++    }
++    try testing.expectEqual(len, result.len);
++}
++
++test "search match rows" {
++    const alloc = testing.allocator;
++    const io = testing.io;
++    var t: Terminal = try .init(io, alloc, .{
++        .cols = 10,
++        .rows = 5,
++        .max_scrollback_bytes = std.math.maxInt(usize),
++    });
++    defer t.deinit(alloc);
++    const list: *PageList = &t.screens.active.pages;
++
++    // Rows with two matches, one match and no match, with a long part of
++    // the scrollback with none, and a match in the active area.
++    var s = t.vtStream();
++    defer s.deinit();
++    var n: usize = 0;
++    while (list.totalPages() < 6) : (n += 1) {
++        if (list.totalPages() == 3) {
++            s.nextSlice("\r\n");
++        } else switch (n % 7) {
++            0 => s.nextSlice("ab ab\r\n"),
++            3 => s.nextSlice("ab\r\n"),
++            else => s.nextSlice("\r\n"),
++        }
++    }
++    s.nextSlice("ab\r\n");
++
++    var search: ScreenSearch = try .init(alloc, t.screens.active, "ab");
++    defer search.deinit();
++    try search.searchAll();
++
++    var all: std.ArrayList(u64) = .empty;
++    defer all.deinit(alloc);
++    try allMatchRowsForTest(&search, alloc, &all);
++    try testing.expect(all.items.len > 100);
++
++    const total = list.total_rows;
++    for ([_]usize{ 0, 1, 2, 3, 97, 500, total - 1, total, total + 9 }) |steps| {
++        try expectMatchRowsForTest(&search, alloc, all.items, steps);
++    }
++
++    // The selected match.
++    var none: [0]u64 = undefined;
++    try testing.expectEqual(null, search.matchRows(&none).selected);
++    for ([_]ScreenSearch.Select{ .next, .next, .next, .prev, .prev, .prev }) |to| {
++        _ = try search.select(to);
++        const pin = search.selectedMatch().?.startPin();
++        try testing.expectEqual(
++            list.pointFromPin(.screen, pin).?.screen.y,
++            search.matchRows(&none).selected.?,
++        );
++    }
++    // The selection went past the newest match, to the oldest one.
++    try testing.expectEqual(all.items[0], search.matchRows(&none).selected.?);
++
++    // A stale page before the prune: its matches are left out, and the rows
++    // of the other pages stay.
++    list.invalidateNodeLayout(list.pages.first.?.next.?);
++    const before = all.items.len;
++    all.clearRetainingCapacity();
++    try allMatchRowsForTest(&search, alloc, &all);
++    try testing.expect(all.items.len < before);
++    for ([_]usize{ 1, 97, 500, total }) |steps| {
++        try expectMatchRowsForTest(&search, alloc, all.items, steps);
++    }
++
++    // The oldest page is gone: all rows move up.
++    list.eraseHistory(.{ .history = .{ .y = list.pages.first.?.rows() - 1 } });
++    try testing.expect(list.total_rows < total);
++    all.clearRetainingCapacity();
++    try allMatchRowsForTest(&search, alloc, &all);
++    for ([_]usize{ 1, 97, 500, list.total_rows }) |steps| {
++        try expectMatchRowsForTest(&search, alloc, all.items, steps);
++    }
++}
++
++test "search match rows across pages" {
++    const alloc = testing.allocator;
++    const io = testing.io;
++    var t: Terminal = try .init(io, alloc, .{
++        .cols = 10,
++        .rows = 2,
++        .max_scrollback_bytes = std.math.maxInt(usize),
++    });
++    defer t.deinit(alloc);
++    const list: *PageList = &t.screens.active.pages;
++
++    var s = t.vtStream();
++    defer s.deinit();
++    while (list.totalPages() < 4) s.nextSlice("abcdefg");
++
++    var search: ScreenSearch = try .init(alloc, t.screens.active, "abcdefg");
++    defer search.deinit();
++    try search.searchAll();
++
++    // The active area is on two pages here. The marks must not depend on the
++    // order of the active results.
++    try testing.expect(list.getTopLeft(.active).node != list.pages.last.?);
++    var all: std.ArrayList(u64) = .empty;
++    defer all.deinit(alloc);
++    try allMatchRowsForTest(&search, alloc, &all);
++    for ([_]usize{ 10, list.total_rows }) |steps| {
++        try expectMatchRowsForTest(&search, alloc, all.items, steps);
++    }
++}
++
++test "search match rows without scrollback" {
++    const alloc = testing.allocator;
++    const io = testing.io;
++    var t: Terminal = try .init(io, alloc, .{
++        .cols = 10,
++        .rows = 3,
++        .max_scrollback_bytes = 0,
++    });
++    defer t.deinit(alloc);
++
++    var s = t.vtStream();
++    defer s.deinit();
++    for (0..20) |_| s.nextSlice("ab\r\n");
++    s.nextSlice("x\r\nab");
++
++    var search: ScreenSearch = try .init(alloc, t.screens.active, "ab");
++    defer search.deinit();
++    try search.searchAll();
++
++    // The rows count from the top of the active area, as the scrollbar does.
++    var out: [8]u64 = undefined;
++    const result = search.matchRows(&out);
++    try testing.expectEqual(3, result.total);
++    try testing.expectEqualSlices(u64, &.{ 0, 2 }, out[0..result.len]);
++}
+diff --git a/src/terminal/search/terminal.zig b/src/terminal/search/terminal.zig
+index e10d2aa1c..7cbb7fca7 100644
+--- a/src/terminal/search/terminal.zig
++++ b/src/terminal/search/terminal.zig
+@@ -396,6 +396,22 @@ pub const TerminalSearch = struct {
+         return self.viewport_matches.items;
+     }
+ 
++    /// The rows of the matches on the active screen. See
++    /// `ScreenSearch.matchRows`. Null if there is no search of the screen
++    /// that is active now: the next `feed` starts it.
++    ///
++    /// Like `feed`, this reads the terminal.
++    pub fn matchRows(
++        self: *const TerminalSearch,
++        t: *const Terminal,
++        out: []u64,
++    ) ?ScreenSearch.MatchRows {
++        const key = t.screens.active_key;
++        const search = self.screens.getPtrConst(key) orelse return null;
++        if (!self.screenIsValid(&t.screens, key, search)) return null;
++        return search.matchRows(out);
++    }
++
+     fn clearViewportMatches(self: *TerminalSearch) void {
+         for (self.viewport_matches.items) |*hl| hl.deinit(self.alloc);
+         self.viewport_matches.clearRetainingCapacity();
