@@ -1404,13 +1404,19 @@ GHOSTTY_API void ghostty_surface_free_text(ghostty_surface_t, ghostty_text_s*);
 // Write the rows where the matches of the current search start, for the marks
 // on a scrollbar. Row 0 is the oldest row, and the rows are in ascending
 // order. The scrollbar is split into rows_len steps of the same size, and
-// each step with a match gives one row. If there is a space for each row of
-// the scrollbar, this gives every row with a match.
+// each step with a match gives one row. If rows_len is at least the number of
+// rows of the scrollbar, this gives every row with a match.
 //
-// Returns false, and writes nothing, if there is no search yet. While the
-// search runs, or after new output, the rows are of the matches found so
-// far, and after a change of the needle they can be of the old needle for a
-// moment. Read them again after each GHOSTTY_ACTION_SEARCH_TOTAL.
+// Returns false, and writes nothing, if there is no search of the active
+// screen yet: also for a moment after a change of the needle or of the screen.
+// While the search runs, or after new output, the rows are of the matches
+// found so far, and right after a change of the needle they can still be of
+// the old needle.
+//
+// Read them again after each GHOSTTY_ACTION_SEARCH_TOTAL,
+// GHOSTTY_ACTION_SEARCH_SELECTED and GHOSTTY_ACTION_SCROLLBAR. The rows can
+// move while the number of matches stays the same: a full scrollback drops
+// its oldest rows.
 //
 // This holds the terminal lock one time. The cost depends on the pages of the
 // scrollback and on rows_len, and almost not on the number of matches: about

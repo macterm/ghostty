@@ -245,8 +245,8 @@ pub const ScreenSearch = struct {
     /// `out.len` steps of the same size, and each step with a match gives
     /// the row of its newest match.
     ///
-    /// This doesn't look at each history match: the cost depends on the
-    /// number of pages and on `out.len`. A match on a page that is gone or
+    /// This looks at each active match but not at each history match: the
+    /// cost depends on the number of pages and on `out.len`. A match on a page that is gone or
     /// changed since the last feed is left out.
     ///
     /// The caller must hold the necessary locks to access the screen state,
@@ -265,8 +265,8 @@ pub const ScreenSearch = struct {
         );
         var validator: NodeValidator = .init(pages);
 
-        // Look at each active result: there are few, and the ones of one
-        // page aren't always together.
+        // Look at each active result: they are all on the few pages of the
+        // active area, and the ones of one page aren't always together.
         for (self.active_results.items) |*hl| {
             const top = validator.highlightTop(hl) orelse continue;
             marks.add(top, hl[0..1]);
@@ -2614,8 +2614,11 @@ fn allMatchRowsForTest(
     var i = matches.len;
     while (i > 0) {
         i -= 1;
-        const chunk = matches[i].chunks.get(0);
-        if (!pages.nodeIsValid(chunk.node, chunk.serial)) continue;
+        const chunks = matches[i].chunks.slice();
+        const valid = for (chunks.items(.node), chunks.items(.serial)) |node, serial| {
+            if (!pages.nodeIsValid(node, serial)) break false;
+        } else true;
+        if (!valid) continue;
         const y = pages.pointFromPin(.screen, matches[i].startPin()).?.screen.y;
         try rows.append(alloc, y);
     }
@@ -2757,6 +2760,18 @@ test "search match rows across pages" {
     try testing.expect(list.getTopLeft(.active).node != list.pages.last.?);
     var all: std.ArrayList(u64) = .empty;
     defer all.deinit(alloc);
+    try allMatchRowsForTest(&search, alloc, &all);
+    for ([_]usize{ 10, list.total_rows }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+
+    // One page is stale: a match that is also on the page before it is left
+    // out, though the page that it starts on is valid.
+    const stale = list.pages.first.?.next.?;
+    const last_row = stale.prev.?.rows() - 1;
+    try testing.expect(std.mem.indexOfScalar(u64, all.items, last_row) != null);
+    list.invalidateNodeLayout(stale);
+    all.clearRetainingCapacity();
     try allMatchRowsForTest(&search, alloc, &all);
     for ([_]usize{ 10, list.total_rows }) |steps| {
         try expectMatchRowsForTest(&search, alloc, all.items, steps);

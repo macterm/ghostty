@@ -141,8 +141,8 @@ pub fn deinit(self: *Thread) void {
 /// The rows of the matches on the active screen (`ScreenSearch.matchRows`).
 /// Null if there is no search yet.
 ///
-/// Any thread can call this until the search thread is stopped. The caller
-/// must not hold the terminal mutex.
+/// Any thread can call this until `deinit`. The caller must not hold the
+/// terminal mutex.
 pub fn matchRows(self: *Thread, out: []u64) ?ScreenSearch.MatchRows {
     self.search_mutex.lock(global.io());
     defer self.search_mutex.unlock(global.io());
@@ -736,4 +736,89 @@ test {
             .y = 0,
         } }, t.screens.active.pages.pointFromPin(.screen, sel.end).?);
     }
+}
+
+test "match rows during a search" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var mutex: std.Io.Mutex = .init;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 5,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    for (0..20_000) |_| stream.nextSlice("ab\r\n");
+
+    var ud: TestUserData = .{};
+    defer ud.deinit();
+    var thread: Thread = try .init(alloc, .{
+        .mutex = &mutex,
+        .terminal = &t,
+        .event_cb = &TestUserData.callback,
+        .event_userdata = &ud,
+    });
+    defer thread.deinit();
+    _ = thread.mailbox.push(
+        io,
+        .{ .change_needle = try .init(alloc, @as([]const u8, "ab")) },
+        .forever,
+    );
+
+    const result = result: {
+        var os_thread = try std.Thread.spawn(.{}, threadMain, .{&thread});
+        defer {
+            thread.stop.notify() catch unreachable;
+            os_thread.join();
+        }
+        try thread.wakeup.notify();
+
+        // Read all the time while the search adds results.
+        const rows = try alloc.alloc(u64, t.screens.active.pages.total_rows);
+        defer alloc.free(rows);
+        while (!ud.reset.isSet()) {
+            const v = thread.matchRows(rows) orelse continue;
+            // The search goes from new to old, with a match on each row.
+            for (rows[0..v.len], 20_000 - v.len..) |row, expected| {
+                try testing.expectEqual(expected, row);
+            }
+        }
+        break :result thread.matchRows(rows).?;
+    };
+    try testing.expectEqual(20_000, result.len);
+}
+
+test "TurnMutex gives a waiting thread its turn" {
+    const io = testing.io;
+    const Reader = struct {
+        mutex: TurnMutex = .{},
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.mutex.lock(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.done.store(true, .release);
+        }
+    };
+
+    var reader: Reader = .{};
+    reader.mutex.lock(io);
+    const thread = thread: {
+        errdefer reader.mutex.unlock(io);
+        break :thread try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    };
+    defer thread.join();
+
+    // The reader waits when it holds the turn.
+    while (reader.mutex.turn.tryLock()) {
+        reader.mutex.turn.unlock(io);
+        std.Thread.yield() catch {};
+    }
+
+    reader.mutex.unlock(io);
+    reader.mutex.lock(io);
+    defer reader.mutex.unlock(io);
+    try testing.expect(reader.done.load(.acquire));
 }

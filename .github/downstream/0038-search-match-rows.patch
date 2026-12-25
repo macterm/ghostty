@@ -1,6 +1,6 @@
-From a7a71ee484f0d3402c3a48a490a4cbb945fc3f59 Mon Sep 17 00:00:00 2001
+From 8457c6245b0814c368355b06b1bcc6e6bf463ee9 Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
-Date: Sat, 26 Dec 2026 01:06:58 +0900
+Date: Sat, 26 Dec 2026 01:18:04 +0900
 Subject: [PATCH] search: give the rows of the matches, so that a scrollbar can
  mark them on a very long scrollback
 
@@ -12,21 +12,21 @@ ghostty_surface_search_rows gives the rows from the results that the search
 has. The caller chooses the number of steps of its scrollbar, and each step
 with a match gives one row. A binary search in each run of history results
 skips the other matches of a step, so the cost depends on the pages and the
-steps, and not on the matches.
+steps. Only the matches on the pages of the active area are read one by one.
 
 The search thread changes its results in a tick without the terminal lock, so
 the results have a mutex of their own. A reader takes it before the terminal
 lock: it waits for a tick, but the terminal does not.
 ---
- include/ghostty.h                |  31 +++
+ include/ghostty.h                |  37 +++
  src/apprt/embedded.zig           |  25 ++
- src/terminal/search/Thread.zig   |  97 ++++++--
- src/terminal/search/screen.zig   | 399 +++++++++++++++++++++++++++++--
- src/terminal/search/terminal.zig |  16 ++
- 5 files changed, 532 insertions(+), 36 deletions(-)
+ src/terminal/search/Thread.zig   | 182 ++++++++++++--
+ src/terminal/search/screen.zig   | 414 +++++++++++++++++++++++++++++--
+ src/terminal/search/terminal.zig |  45 ++++
+ 5 files changed, 667 insertions(+), 36 deletions(-)
 
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 1df924d05..d64b5051c 100644
+index 1df924d05..1adc70dd7 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
 @@ -471,6 +471,16 @@ typedef struct {
@@ -46,20 +46,26 @@ index 1df924d05..d64b5051c 100644
  typedef enum {
    GHOSTTY_POINT_ACTIVE,
    GHOSTTY_POINT_VIEWPORT,
-@@ -1391,6 +1401,27 @@ GHOSTTY_API bool ghostty_surface_read_text(ghostty_surface_t,
+@@ -1391,6 +1401,33 @@ GHOSTTY_API bool ghostty_surface_read_text(ghostty_surface_t,
                                                ghostty_selection_s,
                                                ghostty_text_s*);
  GHOSTTY_API void ghostty_surface_free_text(ghostty_surface_t, ghostty_text_s*);
 +// Write the rows where the matches of the current search start, for the marks
 +// on a scrollbar. Row 0 is the oldest row, and the rows are in ascending
 +// order. The scrollbar is split into rows_len steps of the same size, and
-+// each step with a match gives one row. If there is a space for each row of
-+// the scrollbar, this gives every row with a match.
++// each step with a match gives one row. If rows_len is at least the number of
++// rows of the scrollbar, this gives every row with a match.
 +//
-+// Returns false, and writes nothing, if there is no search yet. While the
-+// search runs, or after new output, the rows are of the matches found so
-+// far, and after a change of the needle they can be of the old needle for a
-+// moment. Read them again after each GHOSTTY_ACTION_SEARCH_TOTAL.
++// Returns false, and writes nothing, if there is no search of the active
++// screen yet: also for a moment after a change of the needle or of the screen.
++// While the search runs, or after new output, the rows are of the matches
++// found so far, and right after a change of the needle they can still be of
++// the old needle.
++//
++// Read them again after each GHOSTTY_ACTION_SEARCH_TOTAL,
++// GHOSTTY_ACTION_SEARCH_SELECTED and GHOSTTY_ACTION_SCROLLBAR. The rows can
++// move while the number of matches stays the same: a full scrollback drops
++// its oldest rows.
 +//
 +// This holds the terminal lock one time. The cost depends on the pages of the
 +// scrollback and on rows_len, and almost not on the number of matches: about
@@ -111,7 +117,7 @@ index 84b71f41e..fef40edac 100644
      export fn ghostty_surface_refresh(surface: *Surface) void {
          surface.refresh();
 diff --git a/src/terminal/search/Thread.zig b/src/terminal/search/Thread.zig
-index 7b4210678..3e499ecc2 100644
+index 7b4210678..5f7b39e75 100644
 --- a/src/terminal/search/Thread.zig
 +++ b/src/terminal/search/Thread.zig
 @@ -72,6 +72,14 @@ refresh_active: bool = false,
@@ -136,8 +142,8 @@ index 7b4210678..3e499ecc2 100644
 +/// The rows of the matches on the active screen (`ScreenSearch.matchRows`).
 +/// Null if there is no search yet.
 +///
-+/// Any thread can call this until the search thread is stopped. The caller
-+/// must not hold the terminal mutex.
++/// Any thread can call this until `deinit`. The caller must not hold the
++/// terminal mutex.
 +pub fn matchRows(self: *Thread, out: []u64) ?ScreenSearch.MatchRows {
 +    self.search_mutex.lock(global.io());
 +    defer self.search_mutex.unlock(global.io());
@@ -294,8 +300,97 @@ index 7b4210678..3e499ecc2 100644
      try testing.expectEqual(1, ud.viewport.len);
      {
          const sel = ud.viewport[0].untracked();
+@@ -682,3 +737,88 @@ test {
+         } }, t.screens.active.pages.pointFromPin(.screen, sel.end).?);
+     }
+ }
++
++test "match rows during a search" {
++    const alloc = testing.allocator;
++    const io = testing.io;
++    var mutex: std.Io.Mutex = .init;
++    var t: Terminal = try .init(io, alloc, .{
++        .cols = 10,
++        .rows = 5,
++        .max_scrollback_bytes = std.math.maxInt(usize),
++    });
++    defer t.deinit(alloc);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    for (0..20_000) |_| stream.nextSlice("ab\r\n");
++
++    var ud: TestUserData = .{};
++    defer ud.deinit();
++    var thread: Thread = try .init(alloc, .{
++        .mutex = &mutex,
++        .terminal = &t,
++        .event_cb = &TestUserData.callback,
++        .event_userdata = &ud,
++    });
++    defer thread.deinit();
++    _ = thread.mailbox.push(
++        io,
++        .{ .change_needle = try .init(alloc, @as([]const u8, "ab")) },
++        .forever,
++    );
++
++    const result = result: {
++        var os_thread = try std.Thread.spawn(.{}, threadMain, .{&thread});
++        defer {
++            thread.stop.notify() catch unreachable;
++            os_thread.join();
++        }
++        try thread.wakeup.notify();
++
++        // Read all the time while the search adds results.
++        const rows = try alloc.alloc(u64, t.screens.active.pages.total_rows);
++        defer alloc.free(rows);
++        while (!ud.reset.isSet()) {
++            const v = thread.matchRows(rows) orelse continue;
++            // The search goes from new to old, with a match on each row.
++            for (rows[0..v.len], 20_000 - v.len..) |row, expected| {
++                try testing.expectEqual(expected, row);
++            }
++        }
++        break :result thread.matchRows(rows).?;
++    };
++    try testing.expectEqual(20_000, result.len);
++}
++
++test "TurnMutex gives a waiting thread its turn" {
++    const io = testing.io;
++    const Reader = struct {
++        mutex: TurnMutex = .{},
++        done: std.atomic.Value(bool) = .init(false),
++
++        fn run(self: *@This()) void {
++            self.mutex.lock(testing.io);
++            defer self.mutex.unlock(testing.io);
++            self.done.store(true, .release);
++        }
++    };
++
++    var reader: Reader = .{};
++    reader.mutex.lock(io);
++    const thread = thread: {
++        errdefer reader.mutex.unlock(io);
++        break :thread try std.Thread.spawn(.{}, Reader.run, .{&reader});
++    };
++    defer thread.join();
++
++    // The reader waits when it holds the turn.
++    while (reader.mutex.turn.tryLock()) {
++        reader.mutex.turn.unlock(io);
++        std.Thread.yield() catch {};
++    }
++
++    reader.mutex.unlock(io);
++    reader.mutex.lock(io);
++    defer reader.mutex.unlock(io);
++    try testing.expect(reader.done.load(.acquire));
++}
 diff --git a/src/terminal/search/screen.zig b/src/terminal/search/screen.zig
-index ce0a8068d..73482683f 100644
+index ce0a8068d..2f8dd7086 100644
 --- a/src/terminal/search/screen.zig
 +++ b/src/terminal/search/screen.zig
 @@ -141,11 +141,17 @@ pub const ScreenSearch = struct {
@@ -421,8 +516,8 @@ index ce0a8068d..73482683f 100644
 +    /// `out.len` steps of the same size, and each step with a match gives
 +    /// the row of its newest match.
 +    ///
-+    /// This doesn't look at each history match: the cost depends on the
-+    /// number of pages and on `out.len`. A match on a page that is gone or
++    /// This looks at each active match but not at each history match: the
++    /// cost depends on the number of pages and on `out.len`. A match on a page that is gone or
 +    /// changed since the last feed is left out.
 +    ///
 +    /// The caller must hold the necessary locks to access the screen state,
@@ -441,8 +536,8 @@ index ce0a8068d..73482683f 100644
 +        );
 +        var validator: NodeValidator = .init(pages);
 +
-+        // Look at each active result: there are few, and the ones of one
-+        // page aren't always together.
++        // Look at each active result: they are all on the few pages of the
++        // active area, and the ones of one page aren't always together.
 +        for (self.active_results.items) |*hl| {
 +            const top = validator.highlightTop(hl) orelse continue;
 +            marks.add(top, hl[0..1]);
@@ -547,7 +642,7 @@ index ce0a8068d..73482683f 100644
          }
      };
  
-@@ -2419,3 +2601,190 @@ test "search prune history results across pages" {
+@@ -2419,3 +2601,205 @@ test "search prune history results across pages" {
          for (hl.chunks.items(.node)) |node| try testing.expect(node != stale);
      }
  }
@@ -564,8 +659,11 @@ index ce0a8068d..73482683f 100644
 +    var i = matches.len;
 +    while (i > 0) {
 +        i -= 1;
-+        const chunk = matches[i].chunks.get(0);
-+        if (!pages.nodeIsValid(chunk.node, chunk.serial)) continue;
++        const chunks = matches[i].chunks.slice();
++        const valid = for (chunks.items(.node), chunks.items(.serial)) |node, serial| {
++            if (!pages.nodeIsValid(node, serial)) break false;
++        } else true;
++        if (!valid) continue;
 +        const y = pages.pointFromPin(.screen, matches[i].startPin()).?.screen.y;
 +        try rows.append(alloc, y);
 +    }
@@ -711,6 +809,18 @@ index ce0a8068d..73482683f 100644
 +    for ([_]usize{ 10, list.total_rows }) |steps| {
 +        try expectMatchRowsForTest(&search, alloc, all.items, steps);
 +    }
++
++    // One page is stale: a match that is also on the page before it is left
++    // out, though the page that it starts on is valid.
++    const stale = list.pages.first.?.next.?;
++    const last_row = stale.prev.?.rows() - 1;
++    try testing.expect(std.mem.indexOfScalar(u64, all.items, last_row) != null);
++    list.invalidateNodeLayout(stale);
++    all.clearRetainingCapacity();
++    try allMatchRowsForTest(&search, alloc, &all);
++    for ([_]usize{ 10, list.total_rows }) |steps| {
++        try expectMatchRowsForTest(&search, alloc, all.items, steps);
++    }
 +}
 +
 +test "search match rows without scrollback" {
@@ -739,7 +849,7 @@ index ce0a8068d..73482683f 100644
 +    try testing.expectEqualSlices(u64, &.{ 0, 2 }, out[0..result.len]);
 +}
 diff --git a/src/terminal/search/terminal.zig b/src/terminal/search/terminal.zig
-index e10d2aa1c..7cbb7fca7 100644
+index e10d2aa1c..a626d7376 100644
 --- a/src/terminal/search/terminal.zig
 +++ b/src/terminal/search/terminal.zig
 @@ -396,6 +396,22 @@ pub const TerminalSearch = struct {
@@ -765,3 +875,36 @@ index e10d2aa1c..7cbb7fca7 100644
      fn clearViewportMatches(self: *TerminalSearch) void {
          for (self.viewport_matches.items) |*hl| hl.deinit(self.alloc);
          self.viewport_matches.clearRetainingCapacity();
+@@ -765,3 +781,32 @@ test "feed after complete discovers prepended snapshot history" {
+         fresh.activeScreenSearch().?.matchesLen(),
+     );
+ }
++
++test "match rows are of the active screen" {
++    const alloc = testing.allocator;
++    var t: Terminal = try .init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
++    defer t.deinit(alloc);
++    var stream = t.vtStream();
++    defer stream.deinit();
++    stream.nextSlice("\r\nab");
++
++    var search: TerminalSearch = try .init(alloc, "ab");
++    defer search.deinit(&t);
++    var rows: [3]u64 = undefined;
++
++    // No feed yet.
++    try testing.expectEqual(null, search.matchRows(&t, &rows));
++    search.feed(&t, true);
++    while (search.tick() == .progress) {}
++    try testing.expectEqual(1, search.matchRows(&t, &rows).?.len);
++    try testing.expectEqual(1, rows[0]);
++
++    // The other screen has no search before the next feed.
++    _ = try t.switchScreen(.alternate);
++    try testing.expectEqual(null, search.matchRows(&t, &rows));
++    search.feed(&t, true);
++    try testing.expectEqual(0, search.matchRows(&t, &rows).?.len);
++
++    _ = try t.switchScreen(.primary);
++    try testing.expectEqual(1, search.matchRows(&t, &rows).?.len);
++}
