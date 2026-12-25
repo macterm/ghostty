@@ -86,6 +86,7 @@ env:
     .github/downstream/0032-text-point-revealed-row.patch
     .github/downstream/0033-manual-prompt-redraw.patch
     .github/downstream/0034-menu-trigger.patch
+    .github/downstream/0037-projection-under-padding.patch
     .github/downstream/0035-window-padding-update.patch
     .github/downstream/0036-search-prune-runs.patch
     .github/downstream/0038-search-match-rows.patch
