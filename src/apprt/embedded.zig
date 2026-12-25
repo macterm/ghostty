@@ -2342,6 +2342,31 @@ pub const CAPI = struct {
         ptr.deinit();
     }
 
+    /// ghostty_search_rows_s
+    const SearchRows = extern struct {
+        len: usize,
+        total: u64,
+        selected: i64,
+    };
+
+    /// The rows of the search matches. See the comment in ghostty.h.
+    export fn ghostty_surface_search_rows(
+        surface: *Surface,
+        rows: [*]u64,
+        rows_len: usize,
+        result: *SearchRows,
+    ) bool {
+        const core_surface = &surface.core_surface;
+        const search = if (core_surface.search) |*s| s else return false;
+        const v = search.state.matchRows(rows[0..rows_len]) orelse return false;
+        result.* = .{
+            .len = v.len,
+            .total = v.total,
+            .selected = if (v.selected) |row| @intCast(row) else -1,
+        };
+        return true;
+    }
+
     /// Tell the surface that it needs to schedule a render
     export fn ghostty_surface_refresh(surface: *Surface) void {
         surface.refresh();

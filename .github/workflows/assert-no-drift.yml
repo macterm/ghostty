@@ -89,6 +89,7 @@ env:
     .github/downstream/0037-projection-under-padding.patch
     .github/downstream/0035-window-padding-update.patch
     .github/downstream/0036-search-prune-runs.patch
+    .github/downstream/0038-search-match-rows.patch
   # How far behind upstream HEAD the fork's base may fall before the sync is
   # presumed broken. A daily sync should keep this at 0–1 days.
   MAX_AGE_DAYS: "4"

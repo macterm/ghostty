@@ -78,6 +78,7 @@ env:
     .github/downstream/0037-projection-under-padding.patch
     .github/downstream/0035-window-padding-update.patch
     .github/downstream/0036-search-prune-runs.patch
+    .github/downstream/0038-search-match-rows.patch
 
 jobs:
   sync:
