@@ -1,6 +1,6 @@
-From 9413fa20c88237b5314d17e9d796c041e20a6ae3 Mon Sep 17 00:00:00 2001
+From b39982c5c0819bfac6f3698719768c87a5718143 Mon Sep 17 00:00:00 2001
 From: Ethan Lee <ethantlee21@gmail.com>
-Date: Fri, 25 Dec 2026 00:23:42 +0900
+Date: Fri, 25 Dec 2026 23:38:54 +0900
 Subject: [PATCH] search: prune the history results per page, so that a search
  with many matches does not hold the terminal lock
 
