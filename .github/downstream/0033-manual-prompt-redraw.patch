@@ -1,0 +1,162 @@
+From c7d330436c6e10991147db902d1d912194dd9d22 Mon Sep 17 00:00:00 2001
+From: Ethan Lee <ethantlee21@gmail.com>
+Date: Tue, 8 Dec 2026 16:38:07 -0500
+Subject: [PATCH] termio: let a manual surface keep its prompt lines at a
+ resize
+
+Ghostty clears the prompt lines at a resize when the shell asks for a
+redraw (OSC 133;A redraw), because the shell draws the prompt again at
+SIGWINCH. A manual surface whose size does not reach the pty gets no
+redraw, so its prompt stays empty until the next output.
+
+The terminal flag resize_redraws_prompt says if the resize clears the
+prompt. It is configuration, so a full reset keeps it. A manual surface
+starts with false: a resize keeps the prompt lines, as with redraw=0.
+The embedder calls ghostty_surface_set_prompt_redraw with true while the
+surface's size reaches the program, and with false when it does not.
+---
+ include/ghostty.h         |  4 ++++
+ src/apprt/embedded.zig    | 12 +++++++++++
+ src/terminal/Terminal.zig | 12 ++++++++++-
+ src/termio/Manual.zig     | 44 +++++++++++++++++++++++++++++++++++++--
+ 4 files changed, 69 insertions(+), 3 deletions(-)
+
+diff --git a/include/ghostty.h b/include/ghostty.h
+index fa7fa8fdb..4d2f5f625 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1334,6 +1334,10 @@ GHOSTTY_API void ghostty_surface_feed(ghostty_surface_t,
+                                       const uint8_t*,
+                                       uintptr_t);
+ GHOSTTY_API void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t);
++// Whether a resize clears the prompt lines that the shell redraws. A manual
++// surface starts with false: set true while its size reaches the program.
++// Takes the renderer lock, so a manual callback must not call it.
++GHOSTTY_API void ghostty_surface_set_prompt_redraw(ghostty_surface_t, bool);
+ GHOSTTY_API ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
+ GHOSTTY_API uint64_t ghostty_surface_foreground_pid(ghostty_surface_t);
+ GHOSTTY_API ghostty_string_s ghostty_surface_tty_name(ghostty_surface_t);
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 2e0328d9f..2f4e1470d 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -2345,6 +2345,18 @@ pub const CAPI = struct {
+         surface.core_surface.renderer_state.yieldToDemand(global.io());
+     }
+ 
++    /// Set whether a resize of this surface clears the prompt lines that the
++    /// shell redraws (OSC 133;A redraw). A manual surface starts with false.
++    /// Set true when this surface's size reaches the program, and false when
++    /// it does not. Takes the renderer state lock, so a manual callback must
++    /// not call it.
++    export fn ghostty_surface_set_prompt_redraw(surface: *Surface, redraw: bool) void {
++        const core = &surface.core_surface;
++        core.renderer_state.mutex.lockUncancelable(global.io());
++        defer core.renderer_state.mutex.unlock(global.io());
++        core.renderer_state.terminal.flags.resize_redraws_prompt = redraw;
++    }
++
+     /// Update the occlusion state of a surface.
+     export fn ghostty_surface_set_occlusion(surface: *Surface, visible: bool) void {
+         surface.occlusionCallback(visible);
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+index 007aedbaf..ce8e7005f 100644
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -142,6 +142,12 @@ flags: packed struct {
+     /// rather than terminal state so it is preserved across a full reset.
+     resize_pull_scrollback: bool = true,
+ 
++    /// Whether a resize clears the prompt lines that the shell redraws.
++    /// False when the program does not get this terminal's size: the shell
++    /// then draws no prompt, so a resize keeps the lines, as with `redraw=0`.
++    /// This is configuration, so a full reset keeps it.
++    resize_redraws_prompt: bool = true,
++
+     /// True if the terminal is in a password entry mode. This is set
+     /// to true based on termios state. This is set
+     /// to true based on termios state.
+@@ -5070,7 +5076,10 @@ pub fn resize(
+         .cols = opts.cols,
+         .rows = opts.rows,
+         .reflow = self.modes.get(.wraparound),
+-        .prompt_redraw = self.flags.shell_redraws_prompt,
++        .prompt_redraw = if (self.flags.resize_redraws_prompt)
++            self.flags.shell_redraws_prompt
++        else
++            .false,
+         .pull_scrollback = self.flags.resize_pull_scrollback,
+     });
+ 
+@@ -5980,6 +5989,7 @@ pub fn fullReset(self: *Terminal) void {
+         // This is configuration based on the pty rather than terminal
+         // state, so a terminal reset must not change it.
+         .resize_pull_scrollback = self.flags.resize_pull_scrollback,
++        .resize_redraws_prompt = self.flags.resize_redraws_prompt,
+ 
+         .xt_checksum = self.default_xt_checksum,
+     };
+diff --git a/src/termio/Manual.zig b/src/termio/Manual.zig
+index a607553fe..521d5a06e 100644
+--- a/src/termio/Manual.zig
++++ b/src/termio/Manual.zig
+@@ -56,10 +56,12 @@ pub fn deinit(self: *Manual) void {
+     _ = self;
+ }
+ 
+-/// There is no pty, so there is nothing to set up on the terminal.
++/// The embedder decides if this surface's size reaches the program. Until it
++/// says so (`ghostty_surface_set_prompt_redraw`), a resize keeps the prompt
++/// lines: a shell that does not get the resize does not draw them again.
+ pub fn initTerminal(self: *Manual, term: *terminal.Terminal) void {
+     _ = self;
+-    _ = term;
++    term.flags.resize_redraws_prompt = false;
+ }
+ 
+ pub fn threadEnter(
+@@ -215,3 +217,41 @@ test "manual: no callbacks is a safe no-op" {
+     try m.resize(.{ .columns = 1, .rows = 1 }, .{ .width = 1, .height = 1 });
+     try std.testing.expect(m.getProcessInfo(.foreground_pid) == null);
+ }
++
++test "manual: a resize keeps the prompt lines until the host sets prompt redraw" {
++    const alloc = std.testing.allocator;
++    var t: terminal.Terminal = try .init(std.testing.io, alloc, .{ .cols = 30, .rows = 6 });
++    defer t.deinit(alloc);
++    var m: Manual = .init(.{});
++    m.initTerminal(&t);
++
++    // The flag is configuration, so a full reset keeps it.
++    t.fullReset();
++    try std.testing.expect(!t.flags.resize_redraws_prompt);
++
++    // A prompt that asks for the redraw (the default of OSC 133;A).
++    {
++        var s = t.vtStream();
++        defer s.deinit();
++        s.nextSlice("out\r\n" ++
++            "\x1b]133;A;cl=line\x07" ++ "user@host ~/d $ " ++ "\x1b]133;B\x07" ++ "echo");
++    }
++
++    // The shell does not get this size, so the prompt stays.
++    try t.resize(alloc, .{ .cols = 25, .rows = 6 });
++    {
++        const str = try t.plainString(alloc);
++        defer alloc.free(str);
++        try std.testing.expectEqualStrings("out\nuser@host ~/d $ echo", str);
++    }
++
++    // The host says that the size reaches the shell: the resize clears the
++    // prompt, because the shell draws it again.
++    t.flags.resize_redraws_prompt = true;
++    try t.resize(alloc, .{ .cols = 20, .rows = 6 });
++    {
++        const str = try t.plainString(alloc);
++        defer alloc.free(str);
++        try std.testing.expectEqualStrings("out", str);
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+
