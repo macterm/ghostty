@@ -396,6 +396,22 @@ pub const TerminalSearch = struct {
         return self.viewport_matches.items;
     }
 
+    /// The rows of the matches on the active screen. See
+    /// `ScreenSearch.matchRows`. Null if there is no search of the screen
+    /// that is active now: the next `feed` starts it.
+    ///
+    /// Like `feed`, this reads the terminal.
+    pub fn matchRows(
+        self: *const TerminalSearch,
+        t: *const Terminal,
+        out: []u64,
+    ) ?ScreenSearch.MatchRows {
+        const key = t.screens.active_key;
+        const search = self.screens.getPtrConst(key) orelse return null;
+        if (!self.screenIsValid(&t.screens, key, search)) return null;
+        return search.matchRows(out);
+    }
+
     fn clearViewportMatches(self: *TerminalSearch) void {
         for (self.viewport_matches.items) |*hl| hl.deinit(self.alloc);
         self.viewport_matches.clearRetainingCapacity();
@@ -764,4 +780,33 @@ test "feed after complete discovers prepended snapshot history" {
         needle_count,
         fresh.activeScreenSearch().?.matchesLen(),
     );
+}
+
+test "match rows are of the active screen" {
+    const alloc = testing.allocator;
+    var t: Terminal = try .init(testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\r\nab");
+
+    var search: TerminalSearch = try .init(alloc, "ab");
+    defer search.deinit(&t);
+    var rows: [3]u64 = undefined;
+
+    // No feed yet.
+    try testing.expectEqual(null, search.matchRows(&t, &rows));
+    search.feed(&t, true);
+    while (search.tick() == .progress) {}
+    try testing.expectEqual(1, search.matchRows(&t, &rows).?.len);
+    try testing.expectEqual(1, rows[0]);
+
+    // The other screen has no search before the next feed.
+    _ = try t.switchScreen(.alternate);
+    try testing.expectEqual(null, search.matchRows(&t, &rows));
+    search.feed(&t, true);
+    try testing.expectEqual(0, search.matchRows(&t, &rows).?.len);
+
+    _ = try t.switchScreen(.primary);
+    try testing.expectEqual(1, search.matchRows(&t, &rows).?.len);
 }

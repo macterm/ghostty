@@ -1,0 +1,183 @@
+From dc3c9fb0d0781f4544d566fcbd13aabab9052412 Mon Sep 17 00:00:00 2001
+From: Ethan Lee <ethantlee21@gmail.com>
+Date: Mon, 30 Nov 2026 19:47:07 -0500
+Subject: [PATCH] core: put the text point of a selection on the revealed row
+ it starts on
+
+With smooth-scroll the grid can draw rows of the scrollback above the
+viewport, and posToPin already selects them. dumpTextLocked clamped
+the top-left of such a selection to viewport (0,0), so its text point
+was one row below the drawn text, at x 0 in place of its column.
+
+RenderState.Shift.rowAboveOf finds the revealed row of a pin, the
+inverse of rowsAboveAt. The text point is then on that row and its
+column. A selection that starts above the revealed rows has its point
+on the topmost revealed row, where its drawn text starts. A revealed
+row is in no scroll region, so it takes the viewport shift only.
+---
+ src/Surface.zig         | 36 ++++++++++++++++++++---
+ src/terminal/render.zig | 64 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 96 insertions(+), 4 deletions(-)
+
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 3f7e10d92..7e145ab1b 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -2149,7 +2149,13 @@ pub fn dumpTextLocked(
+         // selection is within the viewport.
+ 
+         // Our top-left point. If it doesn't exist in the viewport it must
+-        // be before and we can return (0,0).
++        // be before, and the viewport text starts at (0,0).
++        const shift = self.viewportShift();
++        // The revealed row above the viewport where the text point is,
++        // when the selection starts above the viewport (1 is the row just
++        // above), and its column.
++        var tl_above: ?usize = null;
++        var tl_above_col: usize = 0;
+         const tl_pt: terminal.Point = self.io.terminal.screens.active.pages.pointFromPin(
+             .viewport,
+             tl_pin,
+@@ -2158,6 +2164,18 @@ pub fn dumpTextLocked(
+                 assert(tl_pin.before(vp_tl_pin));
+             }
+ 
++            // Smooth scrolling can draw rows above the viewport (see
++            // `posToPin`). A selection that starts on one of them has its
++            // text point on that row and column. A selection that starts
++            // above them has its point on the topmost row drawn, where its
++            // drawn text starts.
++            if (shift.rowAboveOf(self.io.terminal.screens.active, tl_pin)) |above| {
++                tl_above = above;
++                tl_above_col = tl_pin.x;
++            } else if (shift.overscan.above > 0) {
++                tl_above = shift.overscan.above;
++                tl_above_col = if (sel.rectangle) tl_pin.x else 0;
++            }
+             break :tl .{ .viewport = .{} };
+         };
+ 
+@@ -2183,9 +2201,16 @@ pub fn dumpTextLocked(
+         // Our sizes are all scaled so we need to send the unscaled values back.
+         const content_scale = self.rt_surface.getContentScale() catch .{ .x = 1, .y = 1 };
+         const z = self.zoom();
++        // The cell of the text point: the top-left cell, or the cell of a
++        // revealed row above the viewport (a negative row).
++        const point_col: usize = if (tl_above != null) tl_above_col else tl_coord.x;
++        const point_row: f64 = if (tl_above) |above|
++            -@as(f64, @floatFromInt(above))
++        else
++            @floatFromInt(tl_coord.y);
+         const x: f64 = x: {
+             // Simple x * cell width gives the left
+-            var x: f64 = @floatFromInt(tl_coord.x * self.size.cell.width);
++            var x: f64 = @floatFromInt(point_col * self.size.cell.width);
+ 
+             // Add padding
+             x += @floatFromInt(self.size.padding.left);
+@@ -2200,7 +2225,7 @@ pub fn dumpTextLocked(
+         };
+         const y: f64 = y: {
+             // Simple y * cell height gives the top
+-            var y: f64 = @floatFromInt(tl_coord.y * self.size.cell.height);
++            var y: f64 = point_row * @as(f64, @floatFromInt(self.size.cell.height));
+ 
+             // We want the text baseline
+             y += @floatFromInt(self.size.cell.height);
+@@ -2211,7 +2236,10 @@ pub fn dumpTextLocked(
+ 
+             // Of the row as it is drawn (see `imePointScaled`). A
+             // viewport row is less than the row count, so the cast holds.
+-            y += self.viewportPixelShift() + self.regionShifts().offsetAt(
++            // Scroll regions cover viewport rows only, so a revealed row
++            // has no region shift.
++            y += shift.pixel_offset;
++            if (tl_above == null) y += self.regionShifts().offsetAt(
+                 tl_coord.x,
+                 @intCast(tl_coord.y),
+             );
+diff --git a/src/terminal/render.zig b/src/terminal/render.zig
+index 91dc66b90..ee8e2fd06 100644
+--- a/src/terminal/render.zig
++++ b/src/terminal/render.zig
+@@ -1628,6 +1628,21 @@ pub const RenderState = struct {
+                 self.overscan.above,
+             );
+         }
++
++        /// The k when the row of `pin` is drawn k rows above the
++        /// viewport's first row (1 is the row just above). Null on any
++        /// other row. This is the inverse of `rowsAboveAt`.
++        ///
++        /// Reads the screen's page list, so the caller must hold the lock
++        /// that guards it (the renderer state mutex).
++        pub fn rowAboveOf(self: Shift, s: *const Screen, pin: PageList.Pin) ?usize {
++            var row = s.pages.getTopLeft(.viewport);
++            for (1..self.overscan.above + 1) |k| {
++                row = row.up(1) orelse return null;
++                if (row.node == pin.node and row.y == pin.y) return k;
++            }
++            return null;
++        }
+     };
+ 
+     /// The smooth-scroll shift of `s`, decided exactly as an update draws
+@@ -6971,6 +6986,55 @@ test "RenderState Shift rowsAboveAt resolves the revealed rows" {
+     try testing.expectEqual(0, two.rowsAboveAt(14, 10));
+ }
+ 
++test "RenderState Shift rowAboveOf finds a pin on a revealed row" {
++    // The text point of a selection that starts on a row smooth scrolling
++    // reveals above the viewport is on that row (dumpTextLocked).
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try Terminal.init(io, alloc, .{
++        .cols = 10,
++        .rows = 3,
++    });
++    defer t.deinit(alloc);
++
++    var s = t.vtStream();
++    defer s.deinit();
++
++    // Rows 1 to 6: rows 1 to 3 are scrollback, 4 to 6 the viewport.
++    s.nextSlice("1\r\n2\r\n3\r\n4\r\n5\r\n6");
++    const screen = t.screens.active;
++    const top = screen.pages.getTopLeft(.viewport);
++    const one_up = top.up(1).?;
++    const two_up = top.up(2).?;
++    const three_up = top.up(3).?;
++
++    // No shift: no row is revealed, not even the first row's own.
++    const none: RenderState.Shift = .{};
++    try testing.expectEqual(null, none.rowAboveOf(screen, one_up));
++    try testing.expectEqual(null, none.rowAboveOf(screen, top));
++
++    // Two rows revealed: each is found at its distance, at any column.
++    const two: RenderState.Shift = .{
++        .overscan = .{ .above = 2 },
++        .pixel_offset = 14,
++    };
++    try testing.expectEqual(1, two.rowAboveOf(screen, one_up));
++    var col = two_up;
++    col.x = 5;
++    try testing.expectEqual(2, two.rowAboveOf(screen, col));
++    // A row above the revealed rows, and a row of the viewport, are not.
++    try testing.expectEqual(null, two.rowAboveOf(screen, three_up));
++    try testing.expectEqual(null, two.rowAboveOf(screen, top));
++
++    // resolveShift counts only rows that exist. This function does not
++    // depend on that: it stops at the top of the scrollback.
++    const many: RenderState.Shift = .{ .overscan = .{ .above = 5 } };
++    try testing.expectEqual(3, many.rowAboveOf(screen, three_up));
++    try testing.expectEqual(null, many.rowAboveOf(screen, top));
++}
++
+ test "RenderState RegionShifts resolves a point to the row drawn there" {
+     const testing = std.testing;
+     const contentY = struct {
+-- 
+2.54.0 (Apple Git-157)
+
