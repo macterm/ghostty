@@ -1,0 +1,155 @@
+From d448fb2a769fc84ce4857080822bc8ff02f0f23e Mon Sep 17 00:00:00 2001
+From: Ethan Lee <ethantlee21@gmail.com>
+Date: Thu, 31 Dec 2026 20:48:20 +0900
+Subject: [PATCH] terminal: redraw all rows when the default foreground or
+ background changes
+
+A cell in the default colors keeps no color of its own. The renderer
+reads the default colors when it builds a row, and keeps the result
+until the row is dirty. A set or a reset of the default foreground or
+background (OSC 10, 11, 110, 111, and OSC 21) dirtied no row, so the
+rows that got no new output kept the old color. The background and the
+cursor showed the new color at once, because the renderer draws them at
+each frame.
+
+This shows when a program resets the color and prints nothing after it.
+It also shows when an apprt replays output that ends in a reset, for
+example after a reconnect.
+
+RenderState.update now compares the new default colors with the last
+ones, and marks a full redraw when they change. A palette change was
+already a full redraw (Terminal.Dirty.palette). The cursor color is not
+part of a row.
+---
+ src/terminal/render.zig | 94 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 87 insertions(+), 7 deletions(-)
+
+diff --git a/src/terminal/render.zig b/src/terminal/render.zig
+index ee8e2fd06..01d7b9b0e 100644
+--- a/src/terminal/render.zig
++++ b/src/terminal/render.zig
+@@ -1152,6 +1152,13 @@ pub const RenderState = struct {
+         // forces a redraw, so checking redraw is sufficient.
+         if (redraw) self.colors.palette = t.colors.palette.current;
+ 
++        // A cell in the default colors keeps no color of its own: a renderer
++        // reads these colors when it builds the row, and keeps the result
++        // until the row is dirty. A program that sets or resets the default
++        // foreground or background (OSC 10, 11, 110, 111, OSC 21) dirties no
++        // row, so a change of these colors must redraw all rows. Otherwise
++        // the rows that get no new output keep the old color.
++        var default_colors_changed = false;
+         bg_fg: {
+             // Background/foreground can be unset initially which would
+             // depend on "default" background/foreground. The expected use
+@@ -1159,13 +1166,14 @@ pub const RenderState = struct {
+             // defaults on load so this doesn't happen.
+             const bg = t.colors.background.get() orelse break :bg_fg;
+             const fg = t.colors.foreground.get() orelse break :bg_fg;
+-            if (t.modes.get(.reverse_colors)) {
+-                self.colors.background = fg;
+-                self.colors.foreground = bg;
+-            } else {
+-                self.colors.background = bg;
+-                self.colors.foreground = fg;
+-            }
++            const new_bg, const new_fg = if (t.modes.get(.reverse_colors))
++                .{ fg, bg }
++            else
++                .{ bg, fg };
++            default_colors_changed = !self.colors.background.eql(new_bg) or
++                !self.colors.foreground.eql(new_fg);
++            self.colors.background = new_bg;
++            self.colors.foreground = new_fg;
+         }
+ 
+         // Ensure our row length is exactly our height plus requested
+@@ -1516,6 +1524,10 @@ pub const RenderState = struct {
+ 
+             // Note: we don't clear any row_data here because our rebuild
+             // above did this.
++        } else if (default_colors_changed) {
++            // The row data is current, but every row must be built again
++            // with the new default colors (see above).
++            self.dirty = .full;
+         } else if (any_dirty and self.dirty == .false) {
+             self.dirty = .partial;
+         }
+@@ -4160,6 +4172,74 @@ test "colors" {
+     try testing.expectEqual(0xFF, p0.b);
+ }
+ 
++test "default color change redraws all rows" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var t = try Terminal.init(io, alloc, .{
++        .cols = 10,
++        .rows = 5,
++    });
++    defer t.deinit(alloc);
++    t.colors.foreground = .init(.{ .r = 0xEE, .g = 0xEE, .b = 0xEE });
++    t.colors.background = .init(.{ .r = 0x11, .g = 0x11, .b = 0x11 });
++
++    var s = t.vtStream();
++    defer s.deinit();
++
++    var state: RenderState = .empty;
++    defer state.deinit(alloc);
++
++    const Clean = struct {
++        fn run(st: *RenderState) void {
++            st.dirty = .false;
++            const row_data = st.row_data.slice();
++            @memset(row_data.items(.dirty), false);
++        }
++    };
++
++    s.nextSlice("hello\r\nworld");
++    try state.update(alloc, &t);
++    Clean.run(&state);
++
++    // Each set and reset of the default foreground and background,
++    // with no output, redraws all rows.
++    const cases = [_][]const u8{
++        "\x1b]10;#FF0000\x1b\\",
++        "\x1b]110\x1b\\",
++        "\x1b]11;#0000FF\x07",
++        "\x1b]111\x07",
++        "\x1b]21;foreground=#00FF00\x1b\\",
++        "\x1b]21;foreground=\x1b\\",
++        "\x1b[?5h",
++        "\x1b[?5l",
++    };
++    for (cases) |case| {
++        s.nextSlice(case);
++        try state.update(alloc, &t);
++        try testing.expectEqual(.full, state.dirty);
++        Clean.run(&state);
++    }
++    try testing.expectEqual(0xEE, state.colors.foreground.r);
++    try testing.expectEqual(0x11, state.colors.background.r);
++
++    // A palette entry redraws all rows too.
++    s.nextSlice("\x1b]4;1;#123456\x07");
++    try state.update(alloc, &t);
++    try testing.expectEqual(.full, state.dirty);
++    Clean.run(&state);
++    s.nextSlice("\x1b]104;1\x07");
++    try state.update(alloc, &t);
++    try testing.expectEqual(.full, state.dirty);
++    Clean.run(&state);
++
++    // The same color again, and the cursor color, redraw nothing.
++    s.nextSlice("\x1b]10;#EEEEEE\x07\x1b]12;#FF0000\x07");
++    try state.update(alloc, &t);
++    try testing.expectEqual(.false, state.dirty);
++}
++
+ test "selection single line" {
+     const testing = std.testing;
+     const alloc = testing.allocator;
+-- 
+2.54.0 (Apple Git-157)
+

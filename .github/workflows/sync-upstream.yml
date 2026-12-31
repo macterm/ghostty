@@ -80,6 +80,7 @@ env:
     .github/downstream/0036-search-prune-runs.patch
     .github/downstream/0038-search-match-rows.patch
     .github/downstream/0039-color-change-reset.patch
+    .github/downstream/0040-default-color-redraw.patch
 
 jobs:
   sync:
