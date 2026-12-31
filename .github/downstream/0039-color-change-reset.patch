@@ -1,0 +1,305 @@
+From c2e40616fb7d90a4678dad5fc1082649ca4d1f5f Mon Sep 17 00:00:00 2001
+From: Ethan Lee <ethantlee21@gmail.com>
+Date: Thu, 31 Dec 2026 16:09:07 +0900
+Subject: [PATCH] termio: say in a color report if a program reset the color,
+ and report OSC 21
+
+An apprt got a reset of a color (OSC 104, 110, 111, 112) as a change to
+the default color, with no sign that it was a reset. So it had to guess:
+a report with the numbers of the config was a reset. The guess is wrong
+when a program sets the color of the config, when the report is read in
+another color space than the config, and when a reset crosses a change
+of the config.
+
+ghostty_action_color_change_s now has `reset`. The reset paths set it,
+and r, g and b are the default color as before.
+
+A set or a reset of the kitty color protocol (OSC 21) of the palette,
+the foreground, the background or the cursor now sends the same report
+as OSC 4, 10, 11 and 12 and their resets. Before, it sent no report.
+---
+ include/ghostty.h             |   2 +
+ src/Surface.zig               |   1 +
+ src/apprt/action.zig          |   4 ++
+ src/apprt/surface.zig         |  13 ++++-
+ src/terminal/kitty/color.zig  |  37 +++++++++++++
+ src/termio/stream_handler.zig | 100 +++++++++++++++++++++++-----------
+ 6 files changed, 124 insertions(+), 33 deletions(-)
+
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 1adc70dd7..8bb852f72 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -933,6 +933,8 @@ typedef struct {
+   uint8_t r;
+   uint8_t g;
+   uint8_t b;
++  // A program reset the color, so r, g and b are the default color.
++  bool reset;
+ } ghostty_action_color_change_s;
+ 
+ // apprt.action.ConfigChange
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 44cab2834..265e839f6 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -1143,6 +1143,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+                     .r = change.color.r,
+                     .g = change.color.g,
+                     .b = change.color.b,
++                    .reset = change.reset,
+                 },
+             );
+         },
+diff --git a/src/apprt/action.zig b/src/apprt/action.zig
+index fd432b34a..9e9cdbadc 100644
+--- a/src/apprt/action.zig
++++ b/src/apprt/action.zig
+@@ -933,6 +933,10 @@ pub const ColorChange = extern struct {
+     r: u8,
+     g: u8,
+     b: u8,
++
++    /// A program reset the color (OSC 104, 110, 111, 112, or a kitty
++    /// reset), so r, g and b are the default color.
++    reset: bool = false,
+ };
+ 
+ pub const ColorKind = enum(c_int) {
+diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
+index 9858d3a2a..76dc0d624 100644
+--- a/src/apprt/surface.zig
++++ b/src/apprt/surface.zig
+@@ -12,6 +12,17 @@ const MessageData = @import("../datastruct/main.zig").MessageData;
+ 
+ /// The message types that can be sent to a single surface.
+ pub const Message = union(enum) {
++    /// A color that a program set or reset (OSC 4, 10, 11, 12, 21, and
++    /// their resets).
++    pub const ColorChange = struct {
++        target: terminal.osc.color.Target,
++        color: terminal.color.RGB,
++
++        /// A program reset the color, so `color` is the default color and
++        /// no color of the program.
++        reset: bool = false,
++    };
++
+     /// Represents a write request. Magic number comes from the max size
+     /// we want this union to be.
+     pub const WriteReq = MessageData(u8, 255);
+@@ -122,7 +133,7 @@ pub const Message = union(enum) {
+     password_input: bool,
+ 
+     /// A terminal color was changed using OSC sequences.
+-    color_change: terminal.osc.color.ColoredTarget,
++    color_change: ColorChange,
+ 
+     /// Notifies the surface that a tick of the timer that is timing
+     /// out selection scrolling has occurred. "selection scrolling"
+diff --git a/src/terminal/kitty/color.zig b/src/terminal/kitty/color.zig
+index cac47dcc2..ceeb532c6 100644
+--- a/src/terminal/kitty/color.zig
++++ b/src/terminal/kitty/color.zig
+@@ -69,6 +69,22 @@ pub const Kind = union(enum) {
+         };
+     }
+ 
++    /// The color that an OSC color change names for this key, or null for a
++    /// special color that the terminal does not store, so that a change of
++    /// the kitty protocol (OSC 21) reaches the apprt as an OSC 4, 10, 11 or
++    /// 12 change does.
++    pub fn oscTarget(self: Kind) ?terminal.osc.color.Target {
++        return switch (self) {
++            .palette => |p| .{ .palette = p },
++            .special => |special| switch (special) {
++                .foreground => .{ .dynamic = .foreground },
++                .background => .{ .dynamic = .background },
++                .cursor => .{ .dynamic = .cursor },
++                else => null,
++            },
++        };
++    }
++
+     pub fn format(
+         self: Kind,
+         writer: *std.Io.Writer,
+@@ -106,3 +122,24 @@ test "OSC: kitty color protocol kind string" {
+     try testing.expect((Kind{ .special = .foreground }).hasTerminalQueryColor());
+     try testing.expect(!(Kind{ .special = .selection_background }).hasTerminalQueryColor());
+ }
++
++test "OSC: kitty color target" {
++    const testing = std.testing;
++    try testing.expectEqualDeep(
++        terminal.osc.color.Target{ .palette = 42 },
++        (Kind{ .palette = 42 }).oscTarget().?,
++    );
++    try testing.expectEqualDeep(
++        terminal.osc.color.Target{ .dynamic = .foreground },
++        (Kind{ .special = .foreground }).oscTarget().?,
++    );
++    try testing.expectEqualDeep(
++        terminal.osc.color.Target{ .dynamic = .background },
++        (Kind{ .special = .background }).oscTarget().?,
++    );
++    try testing.expectEqualDeep(
++        terminal.osc.color.Target{ .dynamic = .cursor },
++        (Kind{ .special = .cursor }).oscTarget().?,
++    );
++    try testing.expectEqual(null, (Kind{ .special = .selection_background }).oscTarget());
++}
+diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
+index 7b29989a9..0707f08e5 100644
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -1726,6 +1726,7 @@ pub const StreamHandler = struct {
+                             .color_change = .{
+                                 .target = target,
+                                 .color = self.terminal.colors.palette.current[i],
++                                .reset = true,
+                             },
+                         });
+                     },
+@@ -1737,6 +1738,7 @@ pub const StreamHandler = struct {
+                                 self.surfaceMessageWriter(.{ .color_change = .{
+                                     .target = target,
+                                     .color = c,
++                                    .reset = true,
+                                 } });
+                             }
+                         },
+@@ -1747,6 +1749,7 @@ pub const StreamHandler = struct {
+                                 self.surfaceMessageWriter(.{ .color_change = .{
+                                     .target = target,
+                                     .color = c,
++                                    .reset = true,
+                                 } });
+                             }
+                         },
+@@ -1757,6 +1760,7 @@ pub const StreamHandler = struct {
+                                 self.surfaceMessageWriter(.{ .color_change = .{
+                                     .target = target,
+                                     .color = c,
++                                    .reset = true,
+                                 } });
+                             }
+                         },
+@@ -1784,6 +1788,7 @@ pub const StreamHandler = struct {
+                             .color_change = .{
+                                 .target = .{ .palette = @intCast(i) },
+                                 .color = self.terminal.colors.palette.current[i],
++                                .reset = true,
+                             },
+                         });
+                     }
+@@ -1954,43 +1959,74 @@ pub const StreamHandler = struct {
+                         .{ key, color.r, color.g, color.b },
+                     );
+                 },
+-                .set => |v| switch (v.key) {
+-                    .palette => |palette| {
+-                        self.terminal.flags.dirty.palette = true;
+-                        self.terminal.colors.palette.set(palette, v.color);
+-                    },
++                .set => |v| {
++                    switch (v.key) {
++                        .palette => |palette| {
++                            self.terminal.flags.dirty.palette = true;
++                            self.terminal.colors.palette.set(palette, v.color);
++                        },
+ 
+-                    .special => |special| switch (special) {
+-                        .foreground => self.terminal.colors.foreground.set(v.color),
+-                        .background => self.terminal.colors.background.set(v.color),
+-                        .cursor => self.terminal.colors.cursor.set(v.color),
+-                        else => {
+-                            log.warn(
+-                                "ignoring unsupported kitty color protocol key: {f}",
+-                                .{v.key},
+-                            );
+-                            continue;
++                        .special => |special| switch (special) {
++                            .foreground => self.terminal.colors.foreground.set(v.color),
++                            .background => self.terminal.colors.background.set(v.color),
++                            .cursor => self.terminal.colors.cursor.set(v.color),
++                            else => {
++                                log.warn(
++                                    "ignoring unsupported kitty color protocol key: {f}",
++                                    .{v.key},
++                                );
++                                continue;
++                            },
+                         },
+-                    },
++                    }
++
++                    // Notify the surface as for OSC 4, 10, 11 and 12.
++                    if (v.key.oscTarget()) |target| {
++                        self.surfaceMessageWriter(.{ .color_change = .{
++                            .target = target,
++                            .color = v.color,
++                        } });
++                    }
+                 },
+-                .reset => |key| switch (key) {
+-                    .palette => |palette| {
+-                        self.terminal.flags.dirty.palette = true;
+-                        self.terminal.colors.palette.reset(palette);
+-                    },
++                .reset => |key| {
++                    const color: ?terminal.color.RGB = switch (key) {
++                        .palette => |palette| color: {
++                            self.terminal.flags.dirty.palette = true;
++                            self.terminal.colors.palette.reset(palette);
++                            break :color self.terminal.colors.palette.current[palette];
++                        },
+ 
+-                    .special => |special| switch (special) {
+-                        .foreground => self.terminal.colors.foreground.reset(),
+-                        .background => self.terminal.colors.background.reset(),
+-                        .cursor => self.terminal.colors.cursor.reset(),
+-                        else => {
+-                            log.warn(
+-                                "ignoring unsupported kitty color protocol key: {f}",
+-                                .{key},
+-                            );
+-                            continue;
++                        .special => |special| switch (special) {
++                            .foreground => color: {
++                                self.terminal.colors.foreground.reset();
++                                break :color self.terminal.colors.foreground.default;
++                            },
++                            .background => color: {
++                                self.terminal.colors.background.reset();
++                                break :color self.terminal.colors.background.default;
++                            },
++                            .cursor => color: {
++                                self.terminal.colors.cursor.reset();
++                                break :color self.terminal.colors.cursor.default;
++                            },
++                            else => {
++                                log.warn(
++                                    "ignoring unsupported kitty color protocol key: {f}",
++                                    .{key},
++                                );
++                                continue;
++                            },
+                         },
+-                    },
++                    };
++
++                    // Notify the surface as for OSC 104, 110, 111 and 112.
++                    if (key.oscTarget()) |target| if (color) |c| {
++                        self.surfaceMessageWriter(.{ .color_change = .{
++                            .target = target,
++                            .color = c,
++                            .reset = true,
++                        } });
++                    };
+                 },
+             }
+         }
+-- 
+2.54.0 (Apple Git-157)
+
