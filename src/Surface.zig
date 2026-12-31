@@ -1143,6 +1143,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
                     .r = change.color.r,
                     .g = change.color.g,
                     .b = change.color.b,
+                    .reset = change.reset,
                 },
             );
         },

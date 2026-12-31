@@ -12,6 +12,16 @@ const MessageData = @import("../datastruct/main.zig").MessageData;
 
 /// The message types that can be sent to a single surface.
 pub const Message = union(enum) {
+    /// A color that a program set or reset (OSC 4, 10, 11, 12, 21, and
+    /// their resets).
+    pub const ColorChange = struct {
+        target: terminal.osc.color.Target,
+        color: terminal.color.RGB,
+
+        /// A program reset the color, so `color` is the default color.
+        reset: bool = false,
+    };
+
     /// Represents a write request. Magic number comes from the max size
     /// we want this union to be.
     pub const WriteReq = MessageData(u8, 255);
@@ -122,7 +132,7 @@ pub const Message = union(enum) {
     password_input: bool,
 
     /// A terminal color was changed using OSC sequences.
-    color_change: terminal.osc.color.ColoredTarget,
+    color_change: ColorChange,
 
     /// Notifies the surface that a tick of the timer that is timing
     /// out selection scrolling has occurred. "selection scrolling"
