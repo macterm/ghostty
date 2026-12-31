@@ -60,7 +60,11 @@ pub const ScreenSearch = struct {
     /// is mostly immutable once found, while active area results may
     /// change. This lets us easily reset the active area results for a
     /// re-search scenario.
+    ///
+    /// The memory of each history result belongs to its run in
+    /// `history_runs`, so never deinit a history result by itself.
     history_results: std.ArrayList(FlattenedHighlight),
+    history_runs: std.ArrayList(HistoryRun),
     active_results: std.ArrayList(FlattenedHighlight),
 
     /// The dimensions of the screen. When this changes we need to
@@ -77,6 +81,293 @@ pub const ScreenSearch = struct {
 
         pub fn deinit(self: *SelectedMatch, screen: *Screen) void {
             self.highlight.deinit(screen);
+        }
+    };
+
+    /// Consecutive history results that are valid or stale together. A run
+    /// is either all the consecutive results on one page or one result that
+    /// covers several pages.
+    ///
+    /// There can be millions of history results but there are only a few
+    /// runs per page. Work done with the terminal lock held must be per run,
+    /// not per result: this is why validation looks at one result of the
+    /// run, and why a run frees all its results at once.
+    const HistoryRun = struct {
+        /// The number of results in the run.
+        len: usize,
+
+        /// Owns the memory of the results.
+        arena: std.heap.ArenaAllocator.State,
+
+        fn deinit(self: *HistoryRun, alloc: Allocator) void {
+            self.arena.promote(alloc).deinit();
+        }
+
+        /// Append a clone of the result to the results and to the last run,
+        /// or to a new run if the result isn't on the page of the last run.
+        fn append(
+            alloc: Allocator,
+            results: *std.ArrayList(FlattenedHighlight),
+            runs: *std.ArrayList(HistoryRun),
+            hl: *const FlattenedHighlight,
+        ) Allocator.Error!void {
+            try results.ensureUnusedCapacity(alloc, 1);
+
+            const extend = extend: {
+                const prev = results.getLastOrNull() orelse break :extend false;
+                if (prev.chunks.len != 1 or hl.chunks.len != 1) break :extend false;
+                const a = prev.chunks.get(0);
+                const b = hl.chunks.get(0);
+                break :extend a.node == b.node and a.serial == b.serial;
+            };
+            if (!extend) try runs.append(alloc, .{ .len = 0, .arena = .init });
+            const run = &runs.items[runs.items.len - 1];
+            errdefer if (!extend) {
+                run.deinit(alloc);
+                _ = runs.pop();
+            };
+
+            var arena = run.arena.promote(alloc);
+            defer run.arena = arena.state;
+            results.appendAssumeCapacity(try hl.clone(arena.allocator()));
+            run.len += 1;
+        }
+    };
+
+    /// Validates page references against the live page list. This is cheap
+    /// for a sequence of references that goes from newer to older pages, as
+    /// the history results do: the sequence costs one pass over the pages.
+    /// Any other order is still correct, but costs a full scan.
+    const NodeValidator = struct {
+        pages: *const PageList,
+
+        /// Where the next scan starts, and the screen row of its first row.
+        node: ?*PageList.List.Node,
+        top: usize,
+
+        fn init(pages: *const PageList) NodeValidator {
+            const last = pages.pages.last;
+            return .{
+                .pages = pages,
+                .node = last,
+                .top = pages.total_rows - if (last) |node| node.rows() else 0,
+            };
+        }
+
+        /// True if every page of the highlight is live and unchanged.
+        fn highlightIsValid(
+            self: *NodeValidator,
+            hl: *const FlattenedHighlight,
+        ) bool {
+            return self.highlightTop(hl) != null;
+        }
+
+        /// The screen row of the first row of the page that the highlight
+        /// starts on. Null if a page of the highlight is gone or changed.
+        fn highlightTop(
+            self: *NodeValidator,
+            hl: *const FlattenedHighlight,
+        ) ?usize {
+            const chunks = hl.chunks.slice();
+            const nodes = chunks.items(.node);
+            const serials = chunks.items(.serial);
+
+            // Chunks are ordered oldest to newest.
+            var i = nodes.len - 1;
+            if (!self.seek(nodes[i], serials[i])) return null;
+
+            // The next result can start on an older page and still end on the
+            // newest page of this one, so only a copy goes to the older pages.
+            var older = self.*;
+            while (i > 0) {
+                i -= 1;
+                if (!older.seek(nodes[i], serials[i])) return null;
+            }
+
+            return older.top;
+        }
+
+        /// Go to the page. False if it is gone or changed.
+        fn seek(
+            self: *NodeValidator,
+            target: *PageList.List.Node,
+            serial: u64,
+        ) bool {
+            if (serial < self.pages.page_serial_epoch) return false;
+            return self.seekOlder(target, serial) orelse {
+                // The page is newer than the last one, or it is gone.
+                var all: NodeValidator = .init(self.pages);
+                if (!(all.seekOlder(target, serial) orelse false)) return false;
+                self.* = all;
+                return true;
+            };
+        }
+
+        /// Seek from the current page to older pages. Null if the page is
+        /// not there.
+        fn seekOlder(
+            self: *NodeValidator,
+            target: *PageList.List.Node,
+            serial: u64,
+        ) ?bool {
+            var top = self.top;
+            var it = self.node;
+            while (it) |node| {
+                if (node == target) {
+                    if (node.serial != serial) return false;
+                    self.node = node;
+                    self.top = top;
+                    return true;
+                }
+                it = node.prev;
+                if (it) |prev| top -= prev.rows();
+            }
+
+            return null;
+        }
+    };
+
+    /// The rows of the matches, for the marks on a scrollbar. Row 0 is the
+    /// oldest row, and the rows count as in `PageList.scrollbar`.
+    pub const MatchRows = struct {
+        /// The number of rows written.
+        len: usize,
+
+        /// The number of rows that the scrollbar covers.
+        total: usize,
+
+        /// The row where the selected match starts.
+        selected: ?usize,
+    };
+
+    /// Get the rows where matches start, in ascending order. If `out` has
+    /// less space than the scrollbar has rows, the rows are split into
+    /// `out.len` steps of the same size, and each step with a match gives
+    /// the row of its newest match.
+    ///
+    /// This looks at each active match but not at each history match: the
+    /// cost depends on the number of pages and on `out.len`. A match on a page that is gone or
+    /// changed since the last feed is left out.
+    ///
+    /// The caller must hold the necessary locks to access the screen state,
+    /// and nothing may change this search during the call.
+    pub fn matchRows(self: *const ScreenSearch, out: []u64) MatchRows {
+        const pages = &self.screen.pages;
+        const total = if (pages.limits.bytes.explicit == 0)
+            pages.rows
+        else
+            pages.total_rows;
+
+        var marks: MatchMarks = .init(
+            out[0..@min(out.len, total)],
+            total,
+            pages.total_rows - total,
+        );
+        var validator: NodeValidator = .init(pages);
+
+        // Look at each active result: they are all on the few pages of the
+        // active area, and the ones of one page aren't always together.
+        for (self.active_results.items) |*hl| {
+            const top = validator.highlightTop(hl) orelse continue;
+            marks.add(top, hl[0..1]);
+        }
+
+        var i: usize = 0;
+        for (self.history_runs.items) |run| {
+            const results = self.history_results.items[i..][0..run.len];
+            i += run.len;
+            const top = validator.highlightTop(&results[0]) orelse continue;
+            marks.add(top, results);
+        }
+
+        return .{
+            .len = marks.finish(),
+            .total = total,
+            .selected = selected: {
+                const m = self.selected orelse break :selected null;
+                const pin = m.highlight.start;
+                if (pin.garbage) break :selected null;
+                const pt = pages.pointFromPin(.screen, pin.*) orelse
+                    break :selected null;
+                break :selected std.math.sub(
+                    usize,
+                    pt.screen.y,
+                    marks.hidden,
+                ) catch null;
+            },
+        };
+    }
+
+    /// Collects the rows for `matchRows`: the newest row of each step.
+    const MatchMarks = struct {
+        /// One item per step.
+        steps: []u64,
+        total: usize,
+
+        /// The rows before the first row of the scrollbar.
+        hidden: usize,
+
+        const none = std.math.maxInt(u64);
+
+        fn init(steps: []u64, total: usize, hidden: usize) MatchMarks {
+            @memset(steps, none);
+            return .{ .steps = steps, .total = total, .hidden = hidden };
+        }
+
+        /// Add results that start on the same page, newest first. `top` is
+        /// the screen row of the first row of the page.
+        fn add(
+            self: *MatchMarks,
+            top: usize,
+            results: []const FlattenedHighlight,
+        ) void {
+            if (self.steps.len == 0) return;
+
+            var rest = results;
+            while (rest.len > 0) {
+                const row = std.math.sub(
+                    usize,
+                    top + startRow(rest[0]),
+                    self.hidden,
+                ) catch return;
+                const step = row * self.steps.len / self.total;
+                const mark = &self.steps[step];
+                if (mark.* == none or mark.* < row) mark.* = row;
+
+                // Skip the other results of this step. A page can have
+                // thousands of them, so this is a binary search.
+                const first = self.hidden + (std.math.divCeil(
+                    usize,
+                    step * self.total,
+                    self.steps.len,
+                ) catch unreachable);
+                if (first <= top) return;
+                rest = rest[std.sort.partitionPoint(
+                    FlattenedHighlight,
+                    rest,
+                    first - top,
+                    isAtOrAfter,
+                )..];
+            }
+        }
+
+        /// Move the rows to the start of the steps. Returns their number.
+        fn finish(self: *MatchMarks) usize {
+            var len: usize = 0;
+            for (self.steps) |row| {
+                if (row == none) continue;
+                self.steps[len] = row;
+                len += 1;
+            }
+            return len;
+        }
+
+        fn startRow(hl: FlattenedHighlight) usize {
+            return hl.chunks.items(.start)[0];
+        }
+
+        fn isAtOrAfter(page_row: usize, hl: FlattenedHighlight) bool {
+            return startRow(hl) >= page_row;
         }
     };
 
@@ -149,6 +440,7 @@ pub const ScreenSearch = struct {
             .state = .active,
             .active_results = .empty,
             .history_results = .empty,
+            .history_runs = .empty,
         };
         errdefer result.deinit();
 
@@ -184,8 +476,17 @@ pub const ScreenSearch = struct {
         }
         for (self.active_results.items) |*hl| hl.deinit(alloc);
         self.active_results.deinit(alloc);
-        for (self.history_results.items) |*hl| hl.deinit(alloc);
+        self.clearHistoryResults();
         self.history_results.deinit(alloc);
+        self.history_runs.deinit(alloc);
+    }
+
+    /// Free all history results. This keeps the capacity of the lists.
+    fn clearHistoryResults(self: *ScreenSearch) void {
+        const alloc = self.allocator();
+        for (self.history_runs.items) |*run| run.deinit(alloc);
+        self.history_runs.clearRetainingCapacity();
+        self.history_results.clearRetainingCapacity();
     }
 
     fn allocator(self: *ScreenSearch) Allocator {
@@ -355,20 +656,6 @@ pub const ScreenSearch = struct {
         }
     }
 
-    fn historyResultIsValid(
-        self: *const ScreenSearch,
-        hl: *const FlattenedHighlight,
-    ) bool {
-        const chunks = hl.chunks.slice();
-        const nodes = chunks.items(.node);
-        const serials = chunks.items(.serial);
-        for (nodes, serials) |node, serial| {
-            if (!self.screen.pages.nodeIsValid(node, serial)) return false;
-        }
-
-        return true;
-    }
-
     /// Clear a selected history match if its flattened page coordinates are
     /// stale. reloadActive only inspects the selected history result, so this
     /// avoids validating every cached result on each active-area refresh.
@@ -378,65 +665,73 @@ pub const ScreenSearch = struct {
         if (m.idx < active_len) return;
 
         const history_idx = m.idx - active_len;
-        if (history_idx < self.history_results.items.len and
-            self.historyResultIsValid(&self.history_results.items[history_idx]))
-        {
-            return;
+        if (history_idx < self.history_results.items.len) {
+            var validator: NodeValidator = .init(&self.screen.pages);
+            if (validator.highlightIsValid(
+                &self.history_results.items[history_idx],
+            )) return;
         }
 
         m.deinit(self.screen);
         self.selected = null;
     }
 
+    /// Remove the history results on pages that are gone or changed.
+    ///
+    /// The caller holds the terminal lock and this runs on every feed of a
+    /// complete search, so the cost must depend on the number of pages and
+    /// not on the number of results. Results only move if an older valid
+    /// result follows a stale one.
     fn pruneHistory(self: *ScreenSearch) void {
-        // Go through our history results in order (newest to oldest) to find
-        // any result that contains an invalid serial.
-        var i: usize = 0;
-        while (i < self.history_results.items.len) {
-            const hl = &self.history_results.items[i];
-            const chunks = hl.chunks.slice();
-            const serials = chunks.items(.serial);
-            const first_serial = serials[0];
-            if (first_serial < self.screen.pages.page_serial_epoch) {
-                // Only a whole-list reset advances the epoch. Results are
-                // newest to oldest, so this result and the entire remaining
-                // suffix predate that reset. Drop them without scanning the
-                // live page list for every captured chunk.
-                const alloc = self.allocator();
-                if (self.selected) |*m| {
-                    const first_pruned = self.active_results.items.len + i;
-                    if (m.idx >= first_pruned) {
-                        m.deinit(self.screen);
-                        self.selected = null;
-                    }
-                }
-                for (self.history_results.items[i..]) |*prune_hl| prune_hl.deinit(alloc);
-                self.history_results.shrinkAndFree(alloc, i);
-                return;
-            }
+        const alloc = self.allocator();
+        const results = self.history_results.items;
+        const runs = self.history_runs.items;
 
-            // Ordinary pruning, layout changes, and replacements do not
-            // advance the epoch. Validate their pointer-plus-generation pairs
-            // against the live list.
-            if (self.historyResultIsValid(hl)) {
-                i += 1;
+        // The history index of the selection before any removal.
+        const selected: ?usize = if (self.selected) |m|
+            std.math.sub(usize, m.idx, self.active_results.items.len) catch null
+        else
+            null;
+
+        var validator: NodeValidator = .init(&self.screen.pages);
+        var read: usize = 0;
+        var write: usize = 0;
+        var runs_len: usize = 0;
+        for (runs) |*run| {
+            const start = read;
+            read += run.len;
+
+            // The results of a run are on the same page, so one is enough.
+            if (validator.highlightIsValid(&results[start])) {
+                if (write != start) @memmove(
+                    results[write..][0..run.len],
+                    results[start..read],
+                );
+                write += run.len;
+                runs[runs_len] = run.*;
+                runs_len += 1;
                 continue;
             }
 
-            // Only this result is known to be invalid. Older results may live
-            // on unrelated pages and remain usable, so remove it individually.
-            const result_idx = self.active_results.items.len + i;
-            if (self.selected) |*m| {
-                if (m.idx == result_idx) {
-                    m.deinit(self.screen);
+            if (selected) |idx| {
+                if (idx >= read) {
+                    self.selected.?.idx -= run.len;
+                } else if (idx >= start) {
+                    self.selected.?.deinit(self.screen);
                     self.selected = null;
-                } else if (m.idx > result_idx) {
-                    m.idx -= 1;
                 }
             }
 
-            var removed = self.history_results.orderedRemove(i);
-            removed.deinit(self.allocator());
+            run.deinit(alloc);
+        }
+        assert(read == results.len);
+
+        self.history_runs.shrinkRetainingCapacity(runs_len);
+        if (write == 0) {
+            // Usually a reset or a cleared scrollback.
+            self.history_results.clearAndFree(alloc);
+        } else {
+            self.history_results.shrinkRetainingCapacity(write);
         }
     }
 
@@ -475,9 +770,12 @@ pub const ScreenSearch = struct {
             if (hl.chunks.items(.node)[0] == history.start_pin.node) continue;
 
             // Same note as tickActive for error handling.
-            var hl_cloned = try hl.clone(alloc);
-            errdefer hl_cloned.deinit(alloc);
-            try self.history_results.append(alloc, hl_cloned);
+            try HistoryRun.append(
+                alloc,
+                &self.history_results,
+                &self.history_runs,
+                &hl,
+            );
 
             // Since history only appends to our results in reverse order,
             // we don't need to update any selected match state. The index
@@ -545,8 +843,7 @@ pub const ScreenSearch = struct {
                 if (h.start_pin.garbage) {
                     h.deinit(self.screen);
                     self.history = null;
-                    for (self.history_results.items) |*hl| hl.deinit(alloc);
-                    self.history_results.clearRetainingCapacity();
+                    self.clearHistoryResults();
                     break :state null;
                 }
 
@@ -601,21 +898,15 @@ pub const ScreenSearch = struct {
             }
             assert(history.start_pin.node == history_node);
 
-            var results: std.ArrayList(FlattenedHighlight) = try .initCapacity(
-                alloc,
-                self.history_results.items.len,
-            );
-            errdefer {
-                for (results.items) |*hl| hl.deinit(alloc);
-                results.deinit(alloc);
-            }
+            var results: std.ArrayList(FlattenedHighlight) = .empty;
+            defer results.deinit(alloc);
+            var runs: std.ArrayList(HistoryRun) = .empty;
+            defer runs.deinit(alloc);
+            errdefer for (runs.items) |*run| run.deinit(alloc);
             while (window.next()) |hl| {
                 if (hl.chunks.items(.node)[0] == history_node) continue;
-
-                var hl_cloned = try hl.clone(alloc);
-                errdefer hl_cloned.deinit(alloc);
                 try tw.check(.history_append_new);
-                try results.append(alloc, hl_cloned);
+                try HistoryRun.append(alloc, &results, &runs, &hl);
             }
 
             // If we have no matches then there is nothing to change
@@ -626,13 +917,17 @@ pub const ScreenSearch = struct {
             // our selection if we have one.
             const added_len = results.items.len;
 
-            // Matches! Reverse our list then append all the remaining
-            // history items that didn't start on our original node.
+            // Matches! Reverse our list then put it before the history
+            // items that we have. This moves those in place, because a copy
+            // of the whole list on each new history page is slow when there
+            // are many matches.
             std.mem.reverse(FlattenedHighlight, results.items);
+            std.mem.reverse(HistoryRun, runs.items);
             try tw.check(.history_append_existing);
-            try results.appendSlice(alloc, self.history_results.items);
-            self.history_results.deinit(alloc);
-            self.history_results = results;
+            try self.history_results.ensureUnusedCapacity(alloc, results.items.len);
+            try self.history_runs.ensureUnusedCapacity(alloc, runs.items.len);
+            self.history_results.insertSlice(alloc, 0, results.items) catch unreachable;
+            self.history_runs.insertSlice(alloc, 0, runs.items) catch unreachable;
 
             // If our prior selection was in the history area, update
             // the offset.
@@ -653,8 +948,7 @@ pub const ScreenSearch = struct {
             if (self.history) |*h| {
                 h.deinit(self.screen);
                 self.history = null;
-                for (self.history_results.items) |*hl| hl.deinit(alloc);
-                self.history_results.clearRetainingCapacity();
+                self.clearHistoryResults();
             }
 
             // If we have a selection in the history area, we need to
@@ -2123,4 +2417,389 @@ test "feed after complete discovers prepended history pages" {
     try search.feed();
     try testing.expect(search.state.isComplete());
     try testing.expectEqual(5, search.matchesLen());
+}
+
+/// Every history result must be in exactly one run, and the results of a run
+/// with several results must all be on the page of its first result.
+fn expectHistoryRunsForTest(search: *const ScreenSearch) !void {
+    var i: usize = 0;
+    for (search.history_runs.items) |run| {
+        try testing.expect(run.len > 0);
+        const results = search.history_results.items[i..][0..run.len];
+        const first = results[0].chunks.get(0);
+        if (run.len > 1) for (results) |hl| {
+            try testing.expectEqual(1, hl.chunks.len);
+            try testing.expectEqual(first.node, hl.chunks.get(0).node);
+            try testing.expectEqual(first.serial, hl.chunks.get(0).serial);
+        };
+        i += run.len;
+    }
+    try testing.expectEqual(search.history_results.items.len, i);
+}
+
+/// The history results must be the valid ones of `before`, in their order.
+fn expectPrunedForTest(
+    search: *const ScreenSearch,
+    before: []const FlattenedHighlight.Chunk,
+) !void {
+    var i: usize = 0;
+    for (before) |chunk| {
+        if (!search.screen.pages.nodeIsValid(chunk.node, chunk.serial)) continue;
+        const actual = search.history_results.items[i].chunks.get(0);
+        try testing.expectEqual(chunk.node, actual.node);
+        try testing.expectEqual(chunk.start, actual.start);
+        i += 1;
+    }
+    try testing.expectEqual(i, search.history_results.items.len);
+    try expectHistoryRunsForTest(search);
+}
+
+test "search history run append frees all on allocation failure" {
+    const S = struct {
+        fn run(alloc: Allocator) !void {
+            var results: std.ArrayList(FlattenedHighlight) = .empty;
+            defer results.deinit(alloc);
+            var runs: std.ArrayList(ScreenSearch.HistoryRun) = .empty;
+            defer runs.deinit(alloc);
+            defer for (runs.items) |*r| r.deinit(alloc);
+
+            // The nodes are only compared. The needle covers two pages in
+            // the middle, so this makes three runs.
+            var nodes: [2]PageList.List.Node = undefined;
+            for ([_][]const usize{ &.{1}, &.{1}, &.{ 0, 1 }, &.{0} }) |idxs| {
+                var hl: FlattenedHighlight = .empty;
+                defer hl.deinit(testing.allocator);
+                for (idxs) |i| try hl.chunks.append(testing.allocator, .{
+                    .node = &nodes[i],
+                    .serial = i,
+                    .start = 0,
+                    .end = 1,
+                });
+
+                const len = results.items.len;
+                errdefer std.debug.assert(results.items.len == len);
+                try ScreenSearch.HistoryRun.append(alloc, &results, &runs, &hl);
+            }
+            try testing.expectEqual(4, results.items.len);
+            try testing.expectEqual(3, runs.items.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{});
+}
+
+test "search prune many history results" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 2,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    const list: *PageList = &t.screens.active.pages;
+
+    var s = t.vtStream();
+    defer s.deinit();
+    while (list.totalPages() < 8) s.nextSlice("error\r\n");
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "error");
+    defer search.deinit();
+    try search.searchAll();
+    try expectHistoryRunsForTest(&search);
+
+    // The runs are per page. This is what makes the prune cheap.
+    const pages = list.totalPages();
+    try testing.expect(search.history_results.items.len > 100 * pages);
+    try testing.expect(search.history_runs.items.len <= pages);
+
+    // Select the oldest match, which stays valid until the end.
+    try testing.expect(try search.select(.prev));
+    const oldest = search.selectedMatch().?.untracked();
+
+    const before = try alloc.alloc(
+        FlattenedHighlight.Chunk,
+        search.history_results.items.len,
+    );
+    defer alloc.free(before);
+    for (before, search.history_results.items) |*chunk, hl| chunk.* = hl.chunks.get(0);
+
+    // Nothing is stale.
+    try search.feed();
+    try testing.expectEqual(before.len, search.history_results.items.len);
+
+    // Make two pages in the middle stale, with valid pages around them.
+    list.invalidateNodeLayout(list.pages.first.?.next.?.next.?);
+    list.invalidateNodeLayout(list.pages.first.?.next.?.next.?.next.?.next.?);
+    try search.feed();
+    try testing.expect(search.history_results.items.len < before.len);
+    try expectPrunedForTest(&search, before);
+    try testing.expectEqual(search.matchesLen() - 1, search.selected.?.idx);
+    try testing.expect(search.selectedMatch().?.untracked().eql(oldest));
+
+    // The page of the selection goes stale.
+    list.invalidateNodeLayout(list.pages.first.?);
+    try search.feed();
+    try expectPrunedForTest(&search, before);
+    try testing.expect(search.selected == null);
+
+    // New history goes before the results that are left.
+    const left = search.history_results.items.len;
+    const total = list.totalPages();
+    while (list.totalPages() < total + 3) s.nextSlice("error\r\n");
+    try search.reloadActive();
+    try testing.expect(search.history_results.items.len > left);
+    try expectHistoryRunsForTest(&search);
+
+    // A reset makes all the results stale.
+    t.fullReset();
+    try search.feed();
+    try testing.expectEqual(0, search.history_results.items.len);
+    try testing.expectEqual(0, search.history_runs.items.len);
+}
+
+test "search prune history results across pages" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 2,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    const list: *PageList = &t.screens.active.pages;
+
+    // One line that wraps over all the pages, so that a match is at or on
+    // each page boundary.
+    var s = t.vtStream();
+    defer s.deinit();
+    while (list.totalPages() < 5) s.nextSlice("abcdefg");
+    s.nextSlice("\r\n\r\n\r\n");
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "abcdefg");
+    defer search.deinit();
+    try search.searchAll();
+    try expectHistoryRunsForTest(&search);
+
+    var crossing: usize = 0;
+    for (search.history_results.items) |hl| {
+        if (hl.chunks.len > 1) crossing += 1;
+    }
+    try testing.expect(crossing > 0);
+
+    // The prune keeps every result, those across pages too.
+    const before = search.history_results.items.len;
+    try search.feed();
+    try testing.expectEqual(before, search.history_results.items.len);
+
+    // A result across pages is stale as soon as one of its pages is.
+    const stale = list.pages.first.?.next.?;
+    list.invalidateNodeLayout(stale);
+    try search.feed();
+    try testing.expect(search.history_results.items.len < before);
+    try expectHistoryRunsForTest(&search);
+    for (search.history_results.items) |hl| {
+        for (hl.chunks.items(.node)) |node| try testing.expect(node != stale);
+    }
+}
+
+/// The rows of all matches, one entry per row, by a look at each match.
+fn allMatchRowsForTest(
+    search: *ScreenSearch,
+    alloc: Allocator,
+    rows: *std.ArrayList(u64),
+) !void {
+    const pages = &search.screen.pages;
+    const matches = try search.matches(alloc);
+    defer alloc.free(matches);
+    var i = matches.len;
+    while (i > 0) {
+        i -= 1;
+        const chunks = matches[i].chunks.slice();
+        const valid = for (chunks.items(.node), chunks.items(.serial)) |node, serial| {
+            if (!pages.nodeIsValid(node, serial)) break false;
+        } else true;
+        if (!valid) continue;
+        const y = pages.pointFromPin(.screen, matches[i].startPin()).?.screen.y;
+        try rows.append(alloc, y);
+    }
+
+    std.mem.sort(u64, rows.items, {}, std.sort.asc(u64));
+    var len: usize = 0;
+    for (rows.items) |y| {
+        if (len > 0 and rows.items[len - 1] == y) continue;
+        rows.items[len] = y;
+        len += 1;
+    }
+    rows.shrinkRetainingCapacity(len);
+}
+
+/// `matchRows` must give the last row of each step of `all`.
+fn expectMatchRowsForTest(
+    search: *const ScreenSearch,
+    alloc: Allocator,
+    all: []const u64,
+    steps: usize,
+) !void {
+    const out = try alloc.alloc(u64, steps);
+    defer alloc.free(out);
+    const result = search.matchRows(out);
+    const total = search.screen.pages.total_rows;
+    try testing.expectEqual(total, result.total);
+    if (steps == 0) return testing.expectEqual(0, result.len);
+
+    var len: usize = 0;
+    for (all, 0..) |row, i| {
+        const last = i + 1 == all.len or
+            (steps < total and row * steps / total != all[i + 1] * steps / total);
+        if (steps >= total or last) {
+            try testing.expect(len < result.len);
+            try testing.expectEqual(row, out[len]);
+            len += 1;
+        }
+    }
+    try testing.expectEqual(len, result.len);
+}
+
+test "search match rows" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 5,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    const list: *PageList = &t.screens.active.pages;
+
+    // Rows with two matches, one match and no match, with a long part of
+    // the scrollback with none, and a match in the active area.
+    var s = t.vtStream();
+    defer s.deinit();
+    var n: usize = 0;
+    while (list.totalPages() < 6) : (n += 1) {
+        if (list.totalPages() == 3) {
+            s.nextSlice("\r\n");
+        } else switch (n % 7) {
+            0 => s.nextSlice("ab ab\r\n"),
+            3 => s.nextSlice("ab\r\n"),
+            else => s.nextSlice("\r\n"),
+        }
+    }
+    s.nextSlice("ab\r\n");
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "ab");
+    defer search.deinit();
+    try search.searchAll();
+
+    var all: std.ArrayList(u64) = .empty;
+    defer all.deinit(alloc);
+    try allMatchRowsForTest(&search, alloc, &all);
+    try testing.expect(all.items.len > 100);
+
+    const total = list.total_rows;
+    for ([_]usize{ 0, 1, 2, 3, 97, 500, total - 1, total, total + 9 }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+
+    // The selected match.
+    var none: [0]u64 = undefined;
+    try testing.expectEqual(null, search.matchRows(&none).selected);
+    for ([_]ScreenSearch.Select{ .next, .next, .next, .prev, .prev, .prev }) |to| {
+        _ = try search.select(to);
+        const pin = search.selectedMatch().?.startPin();
+        try testing.expectEqual(
+            list.pointFromPin(.screen, pin).?.screen.y,
+            search.matchRows(&none).selected.?,
+        );
+    }
+    // The selection went past the newest match, to the oldest one.
+    try testing.expectEqual(all.items[0], search.matchRows(&none).selected.?);
+
+    // A stale page before the prune: its matches are left out, and the rows
+    // of the other pages stay.
+    list.invalidateNodeLayout(list.pages.first.?.next.?);
+    const before = all.items.len;
+    all.clearRetainingCapacity();
+    try allMatchRowsForTest(&search, alloc, &all);
+    try testing.expect(all.items.len < before);
+    for ([_]usize{ 1, 97, 500, total }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+
+    // The oldest page is gone: all rows move up.
+    list.eraseHistory(.{ .history = .{ .y = list.pages.first.?.rows() - 1 } });
+    try testing.expect(list.total_rows < total);
+    all.clearRetainingCapacity();
+    try allMatchRowsForTest(&search, alloc, &all);
+    for ([_]usize{ 1, 97, 500, list.total_rows }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+}
+
+test "search match rows across pages" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 2,
+        .max_scrollback_bytes = std.math.maxInt(usize),
+    });
+    defer t.deinit(alloc);
+    const list: *PageList = &t.screens.active.pages;
+
+    var s = t.vtStream();
+    defer s.deinit();
+    while (list.totalPages() < 4) s.nextSlice("abcdefg");
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "abcdefg");
+    defer search.deinit();
+    try search.searchAll();
+
+    // The active area is on two pages here. The marks must not depend on the
+    // order of the active results.
+    try testing.expect(list.getTopLeft(.active).node != list.pages.last.?);
+    var all: std.ArrayList(u64) = .empty;
+    defer all.deinit(alloc);
+    try allMatchRowsForTest(&search, alloc, &all);
+    for ([_]usize{ 10, list.total_rows }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+
+    // One page is stale: a match that is also on the page before it is left
+    // out, though the page that it starts on is valid.
+    const stale = list.pages.first.?.next.?;
+    const last_row = stale.prev.?.rows() - 1;
+    try testing.expect(std.mem.indexOfScalar(u64, all.items, last_row) != null);
+    list.invalidateNodeLayout(stale);
+    all.clearRetainingCapacity();
+    try allMatchRowsForTest(&search, alloc, &all);
+    for ([_]usize{ 10, list.total_rows }) |steps| {
+        try expectMatchRowsForTest(&search, alloc, all.items, steps);
+    }
+}
+
+test "search match rows without scrollback" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var t: Terminal = try .init(io, alloc, .{
+        .cols = 10,
+        .rows = 3,
+        .max_scrollback_bytes = 0,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    for (0..20) |_| s.nextSlice("ab\r\n");
+    s.nextSlice("x\r\nab");
+
+    var search: ScreenSearch = try .init(alloc, t.screens.active, "ab");
+    defer search.deinit();
+    try search.searchAll();
+
+    // The rows count from the top of the active area, as the scrollbar does.
+    var out: [8]u64 = undefined;
+    const result = search.matchRows(&out);
+    try testing.expectEqual(3, result.total);
+    try testing.expectEqualSlices(u64, &.{ 0, 2 }, out[0..result.len]);
 }

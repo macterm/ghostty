@@ -1,0 +1,729 @@
+From c8986e6ae4566938979b73eeb2557e6821efb3eb Mon Sep 17 00:00:00 2001
+From: Ethan Lee <ethantlee21@gmail.com>
+Date: Wed, 30 Sep 2026 10:18:24 -0400
+Subject: [PATCH] termio: give up a blocked mailbox push when its consumer
+ waits in a join
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Closing a surface could hang the whole app. Surface.deinit joins the IO
+thread; the IO thread's threadExit joins the read thread; and the read
+thread was parked in surfaceMessageWriter's fallback, a `.forever` push
+into the app mailbox — a 64-slot queue that only the app thread drains,
+between ticks, which it never does again once it is inside the join. Three
+threads each waiting on the next. A macOS embedder hit it on every launch
+(thdxg/macterm#464, main-thread stackshot: ghostty_surface_free →
+Surface.deinit → __ulock_wait on "io", "io" in Backend.threadExit waiting
+on "io-reader", "io-reader" in StreamHandler.vt → __ulock_wait2): a
+reattached session replays scrollback dense in OSC 0/2 and OSC 7, so the
+queue was full at the instant a mirror of that session was freed.
+
+The same shape exists for every producer on a thread the surface joins:
+the read thread's renderer-mailbox fallback (the renderer thread is joined
+first), its termio-mailbox fallback (drained by the very IO thread that is
+joining it), and the IO thread's own pushes to the app mailbox (child
+exited, password input, and the resize it mails the renderer).
+
+More producers have it on threads that the teardown waits for:
+
+- The renderer thread and the GPU's frame completion handler push to the
+  app mailbox (a changed health in frameCompleted, and the redraw after an
+  OpenGL frame). The app thread joins the renderer thread, and the
+  renderer's deinit waits for the frames in flight.
+- The search thread pushes its results to the app mailbox, and the app
+  thread joins it first.
+
+renderer.State gets a `closing` flag the surface sets before it joins
+anything, and BlockingQueue.Timeout gets `.abort`: wait like `.forever`,
+but give up once the flag is set, polling it every 5ms so the setter need
+not know the queue. Every push above uses it, except the search thread's
+(below). The embedded surface sets the
+flag before it frees its inspector, because that pushes to the renderer
+mailbox. A message dropped this way was for a surface being torn down; the
+fast `.instant` path and the normal blocking behavior are unchanged.
+
+At a close, these pushes keep `.forever`, because a surface close cannot
+stop their consumer while they wait:
+
+- The app thread's pushes to the renderer and search mailboxes (Surface.zig,
+  embedded.zig). The app thread is the thread that runs the teardown, so it
+  is not in such a push when it joins. The one push in the teardown itself
+  is the inspector's, above: the renderer thread still runs then.
+- The CoreText shaper's push to its CFRelease thread. The shaper owns that
+  thread and stops it only in its own deinit.
+- StreamHandler.rendererMessageWriter. Nothing calls it, and it does not
+  compile (its pushes have no `io`), so it never runs.
+
+The end of a search with the surface open joins the search thread too,
+and the surface is not closing then. The renderer thread can then wait on
+the full app mailbox, so a push to the renderer mailbox can wait too.
+Each search therefore has a flag of its own, `stopping`, which
+Search.deinit sets before the join, at the end of a search and at a
+close. Every push of the search thread, to the app mailbox and to the
+renderer mailbox, uses it.
+
+The search thread also reset the renderer's search state and the counts
+in the apprt (search_total and search_selected) when it quit. That reset
+can now be dropped, and a dropped reset would leave an old highlight or
+count. The app thread therefore does the reset itself after the join
+(Surface.endSearch). Its pushes come after all that the search thread
+pushed. A count can still be in the app mailbox after the reset, so each
+count carries the generation of its search, and the surface drops a
+count that is not from the search that runs now.
+
+Not changed: the app thread's pushes to the renderer and search mailboxes
+wait forever, at the end of a search too. Such a push can wait on a
+consumer that waits on the full app mailbox, which only the app thread
+drains. For that, the consumer's own mailbox must be full too. This is a
+property of every push from the app thread to those threads, not of the
+search only.
+---
+ src/Surface.zig                   | 174 +++++++++++++++++++++---------
+ src/apprt/embedded.zig            |   5 +
+ src/apprt/surface.zig             |  14 ++-
+ src/datastruct/blocking_queue.zig |  67 ++++++++++++
+ src/renderer/State.zig            |  17 +++
+ src/renderer/generic.zig          |   7 +-
+ src/renderer/opengl/Frame.zig     |   9 +-
+ src/termio/Exec.zig               |  13 ++-
+ src/termio/Termio.zig             |  10 +-
+ src/termio/mailbox.zig            |   8 +-
+ src/termio/stream_handler.zig     |  14 ++-
+ 11 files changed, 273 insertions(+), 65 deletions(-)
+
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 612ffc46c..352bc6118 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -184,6 +184,9 @@ command_timer: ?std.Io.Timestamp = null,
+ /// Search state
+ search: ?Search = null,
+ 
++/// The generation of the last search that started (Search.generation).
++search_generation: u32 = 0,
++
+ /// Used to rate limit BEL handling.
+ last_bell_time: ?std.Io.Timestamp = null,
+ 
+@@ -211,7 +214,20 @@ const Search = struct {
+     state: terminal.search.Thread,
+     thread: std.Thread,
+ 
++    /// Tells the counts that this search sends from the counts of an
++    /// earlier search (apprt.surface.Message.SearchCount).
++    generation: u32,
++
++    /// Set before the join below. Every push of the search thread gives up
++    /// then: the app thread, which drains the surface mailbox, waits in the
++    /// join, and the renderer thread can wait on that full mailbox. This is
++    /// true at the end of a search with the surface open as well as at a
++    /// surface close.
++    stopping: std.atomic.Value(bool) = .init(false),
++
+     pub fn deinit(self: *Search) void {
++        self.stopping.store(true, .release);
++
+         // Notify the thread to stop
+         self.state.stop.notify() catch |err| log.err(
+             "error notifying search thread to stop, may stall err={}",
+@@ -830,6 +846,11 @@ pub fn init(
+ }
+ 
+ pub fn deinit(self: *Surface) void {
++    // Tell producers on the threads joined below that their consumers are
++    // going away, so a mailbox push blocked on a full queue gives up rather
++    // than holding the join forever (see renderer.State.closing).
++    self.renderer_state.closing.store(true, .release);
++
+     // Stop search thread
+     if (self.search) |*s| s.deinit();
+ 
+@@ -1228,23 +1249,75 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+         },
+ 
+         .search_total => |v| {
++            if (!self.isCurrentSearch(v.generation)) return;
+             _ = try self.rt_app.performAction(
+                 .{ .surface = self },
+                 .search_total,
+-                .{ .total = v },
++                .{ .total = v.value },
+             );
+         },
+ 
+         .search_selected => |v| {
++            if (!self.isCurrentSearch(v.generation)) return;
+             _ = try self.rt_app.performAction(
+                 .{ .surface = self },
+                 .search_selected,
+-                .{ .selected = v },
++                .{ .selected = v.value },
+             );
+         },
+     }
+ }
+ 
++/// True if a count of the given search generation is for the search that
++/// runs now. A count of a search that ended can still be in the mailbox
++/// (see endSearch).
++fn isCurrentSearch(self: *const Surface, generation: u32) bool {
++    const s = if (self.search) |*s| s else return false;
++    return s.generation == generation;
++}
++
++/// Stop the search thread, then reset the search state of the renderer and
++/// the counts in the apprt. Call this on the app thread with the surface
++/// open.
++///
++/// The search thread sends no reset of its own: its pushes give up during
++/// the join (Search.stopping), and a dropped reset would leave an old
++/// highlight or count. The resets here come after all that the search
++/// thread pushed. A count that is still in the surface mailbox is dropped
++/// when it arrives (isCurrentSearch).
++fn endSearch(self: *Surface) void {
++    const s: *Search = if (self.search) |*s| s else return;
++    s.deinit();
++    self.search = null;
++
++    _ = self.renderer_thread.mailbox.push(
++        global.io(),
++        .{ .search_selected_match = null },
++        .forever,
++    );
++    _ = self.renderer_thread.mailbox.push(
++        global.io(),
++        .{ .search_viewport_matches = .{
++            .arena = .init(self.alloc),
++            .matches = &.{},
++        } },
++        .forever,
++    );
++    self.renderer_thread.wakeup.notify() catch |err|
++        log.warn("error notifying the renderer of the search end err={}", .{err});
++
++    _ = self.rt_app.performAction(
++        .{ .surface = self },
++        .search_total,
++        .{ .total = null },
++    ) catch |err| log.warn("apprt failed to clear the search total err={}", .{err});
++    _ = self.rt_app.performAction(
++        .{ .surface = self },
++        .search_selected,
++        .{ .selected = null },
++    ) catch |err| log.warn("apprt failed to clear the search selection err={}", .{err});
++}
++
+ fn selectionScrollTick(self: *Surface) !void {
+     // If we're no longer active then we don't do anything.
+     if (!self.selection_scroll_active) return;
+@@ -1503,6 +1576,16 @@ fn searchCallback_(
+     event: terminal.search.Thread.Event,
+ ) !void {
+     // NOTE: This runs on the search thread.
++    //
++    // The app thread joins this thread at the end of a search and at a
++    // surface close. Every push here gives up then (Search.stopping): the
++    // surface mailbox is drained by the app thread, and the renderer thread
++    // can itself wait on a full surface mailbox. Surface.endSearch resets
++    // the renderer and the counts after the join.
++    //
++    // The search fields read here are set before this thread starts and
++    // stay until after the join.
++    const search: *const Search = &self.search.?;
+ 
+     switch (event) {
+         .viewport_matches => |matches_unowned| {
+@@ -1513,15 +1596,22 @@ fn searchCallback_(
+             const matches = try alloc.dupe(terminal.highlight.Flattened, matches_unowned);
+             for (matches) |*m| m.* = try m.clone(alloc);
+ 
+-            _ = self.renderer_thread.mailbox.push(
++            if (self.renderer_thread.mailbox.push(
+                 global.io(),
+                 .{ .search_viewport_matches = .{
+                     .arena = arena,
+                     .matches = matches,
+                 } },
+-                .forever,
+-            );
+-            try self.renderer_thread.wakeup.notify();
++                .{ .abort = &search.stopping },
++            ) == 0) {
++                arena.deinit();
++                return;
++            }
++
++            // The renderer owns the arena now, so an error here must not
++            // reach the errdefer above.
++            self.renderer_thread.wakeup.notify() catch |err|
++                log.warn("error notifying the renderer of search matches err={}", .{err});
+         },
+ 
+         .selected_match => |selected_| {
+@@ -1532,32 +1622,38 @@ fn searchCallback_(
+                 const alloc = arena.allocator();
+                 const match = try sel.highlight.clone(alloc);
+ 
+-                _ = self.renderer_thread.mailbox.push(
++                if (self.renderer_thread.mailbox.push(
+                     global.io(),
+                     .{ .search_selected_match = .{
+                         .arena = arena,
+                         .match = match,
+                     } },
+-                    .forever,
+-                );
++                    .{ .abort = &search.stopping },
++                ) == 0) arena.deinit();
+ 
+                 // Send the selected index to the surface mailbox
+                 _ = self.surfaceMailbox().push(
+-                    .{ .search_selected = sel.idx },
+-                    .forever,
++                    .{ .search_selected = .{
++                        .generation = search.generation,
++                        .value = sel.idx,
++                    } },
++                    .{ .abort = &search.stopping },
+                 );
+             } else {
+                 // Reset our selected match
+                 _ = self.renderer_thread.mailbox.push(
+                     global.io(),
+                     .{ .search_selected_match = null },
+-                    .forever,
++                    .{ .abort = &search.stopping },
+                 );
+ 
+                 // Reset the selected index
+                 _ = self.surfaceMailbox().push(
+-                    .{ .search_selected = null },
+-                    .forever,
++                    .{ .search_selected = .{
++                        .generation = search.generation,
++                        .value = null,
++                    } },
++                    .{ .abort = &search.stopping },
+                 );
+             }
+ 
+@@ -1566,39 +1662,19 @@ fn searchCallback_(
+ 
+         .total_matches => |total| {
+             _ = self.surfaceMailbox().push(
+-                .{ .search_total = total },
+-                .forever,
+-            );
+-        },
+-
+-        // When we quit, tell our renderer to reset any search state.
+-        .quit => {
+-            _ = self.renderer_thread.mailbox.push(
+-                global.io(),
+-                .{ .search_selected_match = null },
+-                .forever,
+-            );
+-            _ = self.renderer_thread.mailbox.push(
+-                global.io(),
+-                .{ .search_viewport_matches = .{
+-                    .arena = .init(self.alloc),
+-                    .matches = &.{},
++                .{ .search_total = .{
++                    .generation = search.generation,
++                    .value = total,
+                 } },
+-                .forever,
+-            );
+-            try self.renderer_thread.wakeup.notify();
+-
+-            // Reset search totals in the surface
+-            _ = self.surfaceMailbox().push(
+-                .{ .search_total = null },
+-                .forever,
+-            );
+-            _ = self.surfaceMailbox().push(
+-                .{ .search_selected = null },
+-                .forever,
++                .{ .abort = &search.stopping },
+             );
+         },
+ 
++        // Surface.endSearch resets the renderer and the counts after the
++        // join. A reset from here could be dropped (Search.stopping is
++        // already set when this thread quits) and leave old state.
++        .quit => {},
++
+         // Unhandled, so far.
+         .complete => {},
+     }
+@@ -5281,10 +5357,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+             // that GUIs can clean up stale stuff.
+             const performed = self.search != null;
+ 
+-            if (self.search) |*s| {
+-                s.deinit();
+-                self.search = null;
+-            }
++            self.endSearch();
+ 
+             _ = try self.rt_app.performAction(
+                 .{ .surface = self },
+@@ -5311,6 +5384,10 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+                         .event_userdata = self,
+                     }),
+                     .thread = undefined,
++                    .generation = gen: {
++                        self.search_generation +%= 1;
++                        break :gen self.search_generation;
++                    },
+                 };
+                 const s: *Search = &self.search.?;
+                 errdefer s.state.deinit();
+@@ -5327,8 +5404,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+ 
+             // Zero-length text means stop searching.
+             if (text.len == 0) {
+-                s.deinit();
+-                self.search = null;
++                self.endSearch();
+                 break :search;
+             }
+ 
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index fa7299f2f..4f2a6e424 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -801,6 +801,11 @@ pub const Surface = struct {
+     }
+ 
+     pub fn deinit(self: *Surface) void {
++        // The inspector's push below waits for the renderer thread, and
++        // that thread can wait on a full app mailbox. Set the flag first, so
++        // that its pushes give up (renderer.State.closing).
++        self.core_surface.renderer_state.closing.store(true, .release);
++
+         // Shut down our inspector
+         self.freeInspector();
+ 
+diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
+index df703ab4f..2a66138a6 100644
+--- a/src/apprt/surface.zig
++++ b/src/apprt/surface.zig
+@@ -161,10 +161,10 @@ pub const Message = union(enum) {
+     output_activity: terminal.Scrollbar,
+ 
+     /// Search progress update
+-    search_total: ?usize,
++    search_total: SearchCount,
+ 
+     /// Selected search index change
+-    search_selected: ?usize,
++    search_selected: SearchCount,
+ 
+     /// Renderer pushed a new frame, redraw this surface.
+     redraw,
+@@ -202,6 +202,16 @@ pub const Message = union(enum) {
+             .none => void,
+         };
+     };
++
++    /// A count from a search thread. The surface ends a search by joining
++    /// its thread and then clears the counts itself, so a count can still
++    /// be in the mailbox after the search it belongs to has ended. The
++    /// surface drops a count whose search is not the current one.
++    pub const SearchCount = struct {
++        /// The search that sent the count (Surface.Search.generation).
++        generation: u32,
++        value: ?usize,
++    };
+ };
+ 
+ /// A surface mailbox.
+diff --git a/src/datastruct/blocking_queue.zig b/src/datastruct/blocking_queue.zig
+index 883b33cf9..4c5891fef 100644
+--- a/src/datastruct/blocking_queue.zig
++++ b/src/datastruct/blocking_queue.zig
+@@ -55,8 +55,21 @@ pub fn BlockingQueue(
+ 
+             /// Nanoseconds
+             ns: u64,
++
++            /// Wait like `forever`, but give up (the push fails) once the
++            /// flag is true. For a producer on a thread that the consumer
++            /// joins during teardown: a `forever` push into a full queue
++            /// whose consumer has stopped draining — or is itself waiting
++            /// to join this producer — never returns, and neither does the
++            /// join. The flag is polled every `abort_poll_ns`, so whoever
++            /// sets it need not know about this queue.
++            abort: *const std.atomic.Value(bool),
+         };
+ 
++        /// How often an `abort` wait re-reads its flag. Only the slow path
++        /// (a full queue) pays it.
++        const abort_poll_ns: u64 = 5 * std.time.ns_per_ms;
++
+         /// Our data. The values are undefined until they are written.
+         data: [bounds]T = undefined,
+ 
+@@ -142,6 +155,27 @@ pub fn BlockingQueue(
+                             error.Canceled => return 0,
+                         };
+                     },
++
++                    .abort => |flag| {
++                        self.not_full_waiters += 1;
++                        defer self.not_full_waiters -= 1;
++                        while (self.full()) {
++                            if (flag.load(.acquire)) return 0;
++                            self.cond_not_full.waitTimeout(
++                                io,
++                                &self.mutex,
++                                .{
++                                    .duration = .{
++                                        .raw = .fromNanoseconds(abort_poll_ns),
++                                        .clock = .awake,
++                                    },
++                                },
++                            ) catch |err| switch (err) {
++                                error.Timeout => {},
++                                error.Canceled => return 0,
++                            };
++                        }
++                    },
+                 }
+ 
+                 // A timed wait can wake or time out with the queue still
+@@ -354,3 +388,36 @@ test "drain wakes every producer waiting on a full queue" {
+     while (S.len(q) < 2) std.Thread.yield() catch {};
+     for (threads) |t| t.join();
+ }
++
++test "abort push" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    const Q = BlockingQueue(u64, 1);
++    const q = try Q.create(alloc);
++    defer q.destroy(alloc);
++    try testing.expectEqual(@as(Q.Size, 1), q.push(io, 1, .{ .instant = {} }));
++
++    // A flag already set fails without waiting.
++    var flag: std.atomic.Value(bool) = .init(true);
++    try testing.expectEqual(@as(Q.Size, 0), q.push(io, 2, .{ .abort = &flag }));
++
++    // A flag set while a producer waits ends its wait.
++    flag.store(false, .release);
++    const Producer = struct {
++        fn run(queue: *Q, f: *const std.atomic.Value(bool), out: *Q.Size) void {
++            out.* = queue.push(std.testing.io, 2, .{ .abort = f });
++        }
++    };
++    var result: Q.Size = 1;
++    const thr = try std.Thread.spawn(.{}, Producer.run, .{ q, &flag, &result });
++    flag.store(true, .release);
++    thr.join();
++    try testing.expectEqual(@as(Q.Size, 0), result);
++
++    // Room made by the consumer lets the push through as usual.
++    flag.store(false, .release);
++    try testing.expect(q.pop(io) != null);
++    try testing.expectEqual(@as(Q.Size, 1), q.push(io, 2, .{ .abort = &flag }));
++}
+diff --git a/src/renderer/State.zig b/src/renderer/State.zig
+index 118422147..cf63fe390 100644
+--- a/src/renderer/State.zig
++++ b/src/renderer/State.zig
+@@ -33,6 +33,23 @@ preedit: ?Preedit = null,
+ /// need about the mouse.
+ mouse: Mouse = .{},
+ 
++/// Set by the surface as the first step of its teardown, before it joins
++/// its threads. A producer on a thread the surface joins (the IO thread,
++/// its read thread) pushes to the surface, renderer and termio mailboxes
++/// with `.abort = &closing` rather than `.forever`: a forever push into a
++/// full queue never returns once the consumer has stopped draining — the
++/// renderer thread is joined before the IO thread, the IO thread drains
++/// the termio queue on the very thread that joins the read thread, and
++/// the app thread drains its mailbox only between ticks, not while it
++/// waits in `Surface.deinit` — so the join it holds up never completes
++/// either (thdxg/macterm#464). The renderer thread and the GPU's frame
++/// completion handler push to the surface mailbox with it too: the app
++/// thread joins the renderer thread and waits for the frames in flight.
++/// The search thread has a flag of its own (Surface.Search.stopping),
++/// because the end of a search joins it with the surface open. Read
++/// without the mutex.
++closing: std.atomic.Value(bool) = .init(false),
++
+ /// The number of threads currently waiting to acquire `mutex` via
+ /// `lockDemand`. This is not protected by the mutex; it is read by
+ /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 75a73c014..02a4428f0 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -2598,10 +2598,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 self.health.store(health, .seq_cst);
+ 
+                 // Our health value changed, so we notify the surface so that it
+-                // can do something about it.
++                // can do something about it. Not forever: on teardown the
++                // app thread that drains this queue joins the renderer
++                // thread and then waits for the frame we release below
++                // (renderer.State.closing).
+                 _ = self.surface_mailbox.push(.{
+                     .renderer_health = health,
+-                }, .{ .forever = {} });
++                }, .{ .abort = &self.surface_mailbox.surface.renderer_state.closing });
+             }
+ 
+             // Always release our semaphore. The swap chain is
+diff --git a/src/renderer/opengl/Frame.zig b/src/renderer/opengl/Frame.zig
+index eae6c6bf6..5be526821 100644
+--- a/src/renderer/opengl/Frame.zig
++++ b/src/renderer/opengl/Frame.zig
+@@ -91,8 +91,13 @@ pub fn complete(self: *const Self, sync: bool) void {
+     if (presented_frame) |frame| {
+         self.renderer.pushFrame(frame);
+ 
+-        // Notify the surface that it should redraw
+-        _ = self.renderer.surface_mailbox.push(.redraw, .{ .forever = {} });
++        // Notify the surface that it should redraw. Not forever: on
++        // teardown the app thread that drains this queue joins this thread
++        // (renderer.State.closing).
++        const mailbox = self.renderer.surface_mailbox;
++        _ = mailbox.push(.redraw, .{
++            .abort = &mailbox.surface.renderer_state.closing,
++        });
+     }
+ 
+     // Report the health to the renderer.
+diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
+index 2facd6fdc..8a26db72a 100644
+--- a/src/termio/Exec.zig
++++ b/src/termio/Exec.zig
+@@ -284,13 +284,15 @@ fn processExitCommon(td: *termio.Termio.ThreadData, exit_code: u32) void {
+     log.debug("child process exited status={} runtime={}ms", .{ exit_code, runtime_ms });
+ 
+     // We always notify the surface immediately that the child has
+-    // exited and some metadata about the exit.
++    // exited and some metadata about the exit. Not forever: this runs on
++    // the IO thread, which the app thread joins on teardown without
++    // draining its mailbox (renderer.State.closing).
+     _ = td.surface_mailbox.push(.{
+         .child_exited = .{
+             .exit_code = exit_code,
+             .runtime_ms = runtime_ms,
+         },
+-    }, .{ .forever = {} });
++    }, .{ .abort = &td.renderer_state.closing });
+ }
+ 
+ fn processExit(
+@@ -379,10 +381,13 @@ fn termiosTimer(
+ 
+         // We have to notify the surface that we're in password input.
+         // We must block on this because the balanced true/false state
+-        // of this is critical to apprt behavior.
++        // of this is critical to apprt behavior. A surface being torn
++        // down is the exception: its apprt state goes with it, and the
++        // app thread that would drain this is waiting on our exit
++        // (renderer.State.closing).
+         _ = td.surface_mailbox.push(.{
+             .password_input = password_input,
+-        }, .{ .forever = {} });
++        }, .{ .abort = &td.renderer_state.closing });
+     }
+ 
+     // Repeat the timer
+diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
+index 867f9102a..a7f6a0fdf 100644
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -447,7 +447,7 @@ pub fn queueMessage(
+     self.mailbox.send(msg, switch (mutex) {
+         .locked => self.renderer_state.mutex,
+         .unlocked => null,
+-    });
++    }, &self.renderer_state.closing);
+     self.mailbox.notify();
+ }
+ 
+@@ -563,8 +563,12 @@ pub fn resize(
+         }
+     }
+ 
+-    // Mail the renderer so that it can update the GPU and re-render
+-    _ = self.renderer_mailbox.push(global.io(), .{ .resize = size }, .{ .forever = {} });
++    // Mail the renderer so that it can update the GPU and re-render. Not
++    // forever: the renderer thread is joined before this one on teardown,
++    // so a full queue then would never drain (renderer.State.closing).
++    _ = self.renderer_mailbox.push(global.io(), .{ .resize = size }, .{
++        .abort = &self.renderer_state.closing,
++    });
+     self.renderer_wakeup.notify() catch {};
+ }
+ 
+diff --git a/src/termio/mailbox.zig b/src/termio/mailbox.zig
+index 93a69f5dd..d589996b1 100644
+--- a/src/termio/mailbox.zig
++++ b/src/termio/mailbox.zig
+@@ -60,10 +60,16 @@ pub const Mailbox = union(enum) {
+     /// send would block, we'll unlock this mutex, resend the message, and
+     /// lock it again. This handles an edge case where queues are full.
+     /// This may not apply to all writer types.
++    ///
++    /// `abort` ends that wait, dropping the message: the termio thread
++    /// that drains this queue is the thread that joins the read thread on
++    /// teardown, so a read thread waiting here forever would hold up the
++    /// join (see renderer.State.closing).
+     pub fn send(
+         self: *Mailbox,
+         msg: termio.Message,
+         mutex: ?*std.Io.Mutex,
++        abort: *const std.atomic.Value(bool),
+     ) void {
+         switch (self.*) {
+             .spsc => |*mb| send: {
+@@ -92,7 +98,7 @@ pub const Mailbox = union(enum) {
+                 // here.
+                 if (mutex) |m| m.unlock(global.io());
+                 defer if (mutex) |m| m.lockUncancelable(global.io());
+-                _ = mb.queue.push(global.io(), msg, .{ .forever = {} });
++                if (mb.queue.push(global.io(), msg, .{ .abort = abort }) == 0) msg.deinit();
+             },
+         }
+     }
+diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
+index 0990690bd..cc5a007df 100644
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -143,12 +143,22 @@ pub const StreamHandler = struct {
+         if (self.surface_mailbox.push(msg, .{ .instant = {} }) == 0) {
+             self.renderer_state.mutex.unlock(global.io());
+             defer self.renderer_state.mutex.lockUncancelable(global.io());
+-            _ = self.surface_mailbox.push(msg, .{ .forever = {} });
++            // Not forever: the app thread drains this queue only between
++            // ticks, and once it is in Surface.deinit waiting for this
++            // thread's exit it never ticks again (renderer.State.closing).
++            // A message dropped this way frees what it owns.
++            if (self.surface_mailbox.push(msg, .{
++                .abort = &self.renderer_state.closing,
++            }) == 0) msg.deinit();
+         }
+     }
+ 
+     inline fn messageWriter(self: *StreamHandler, msg: termio.Message) void {
+-        self.termio_mailbox.send(msg, self.renderer_state.mutex);
++        self.termio_mailbox.send(
++            msg,
++            self.renderer_state.mutex,
++            &self.renderer_state.closing,
++        );
+         self.termio_messaged = true;
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
