@@ -1718,51 +1718,21 @@ pub const StreamHandler = struct {
                 },
 
                 .reset => |target| switch (target) {
-                    .palette => |i| {
+                    .palette => {
                         self.terminal.flags.dirty.palette = true;
-                        self.terminal.colors.palette.reset(i);
-
-                        self.surfaceMessageWriter(.{
-                            .color_change = .{
-                                .target = target,
-                                .color = self.terminal.colors.palette.current[i],
-                                .reset = true,
-                            },
-                        });
+                        if (resetColor(&self.terminal.colors, target)) |change| {
+                            self.surfaceMessageWriter(.{ .color_change = change });
+                        }
                     },
                     .dynamic => |dynamic| switch (dynamic) {
-                        .foreground => {
-                            self.terminal.colors.foreground.reset();
-
-                            if (self.terminal.colors.foreground.default) |c| {
-                                self.surfaceMessageWriter(.{ .color_change = .{
-                                    .target = target,
-                                    .color = c,
-                                    .reset = true,
-                                } });
-                            }
+                        .foreground => if (resetColor(&self.terminal.colors, target)) |change| {
+                            self.surfaceMessageWriter(.{ .color_change = change });
                         },
-                        .background => {
-                            self.terminal.colors.background.reset();
-
-                            if (self.terminal.colors.background.default) |c| {
-                                self.surfaceMessageWriter(.{ .color_change = .{
-                                    .target = target,
-                                    .color = c,
-                                    .reset = true,
-                                } });
-                            }
+                        .background => if (resetColor(&self.terminal.colors, target)) |change| {
+                            self.surfaceMessageWriter(.{ .color_change = change });
                         },
-                        .cursor => {
-                            self.terminal.colors.cursor.reset();
-
-                            if (self.terminal.colors.cursor.default) |c| {
-                                self.surfaceMessageWriter(.{ .color_change = .{
-                                    .target = target,
-                                    .color = c,
-                                    .reset = true,
-                                } });
-                            }
+                        .cursor => if (resetColor(&self.terminal.colors, target)) |change| {
+                            self.surfaceMessageWriter(.{ .color_change = change });
                         },
                         .pointer_foreground,
                         .pointer_background,
@@ -1960,73 +1930,26 @@ pub const StreamHandler = struct {
                     );
                 },
                 .set => |v| {
-                    switch (v.key) {
-                        .palette => |palette| {
-                            self.terminal.flags.dirty.palette = true;
-                            self.terminal.colors.palette.set(palette, v.color);
-                        },
-
-                        .special => |special| switch (special) {
-                            .foreground => self.terminal.colors.foreground.set(v.color),
-                            .background => self.terminal.colors.background.set(v.color),
-                            .cursor => self.terminal.colors.cursor.set(v.color),
-                            else => {
-                                log.warn(
-                                    "ignoring unsupported kitty color protocol key: {f}",
-                                    .{v.key},
-                                );
-                                continue;
-                            },
-                        },
-                    }
-
+                    const target = v.key.oscTarget() orelse {
+                        log.warn("ignoring unsupported kitty color protocol key: {f}", .{v.key});
+                        continue;
+                    };
+                    if (target == .palette) self.terminal.flags.dirty.palette = true;
                     // Notify the surface as for OSC 4, 10, 11 and 12.
-                    if (v.key.oscTarget()) |target| {
-                        self.surfaceMessageWriter(.{ .color_change = .{
-                            .target = target,
-                            .color = v.color,
-                        } });
+                    if (setColor(&self.terminal.colors, target, v.color)) |change| {
+                        self.surfaceMessageWriter(.{ .color_change = change });
                     }
                 },
                 .reset => |key| {
-                    const color: ?terminal.color.RGB = switch (key) {
-                        .palette => |palette| color: {
-                            self.terminal.flags.dirty.palette = true;
-                            self.terminal.colors.palette.reset(palette);
-                            break :color self.terminal.colors.palette.current[palette];
-                        },
-
-                        .special => |special| switch (special) {
-                            .foreground => color: {
-                                self.terminal.colors.foreground.reset();
-                                break :color self.terminal.colors.foreground.default;
-                            },
-                            .background => color: {
-                                self.terminal.colors.background.reset();
-                                break :color self.terminal.colors.background.default;
-                            },
-                            .cursor => color: {
-                                self.terminal.colors.cursor.reset();
-                                break :color self.terminal.colors.cursor.default;
-                            },
-                            else => {
-                                log.warn(
-                                    "ignoring unsupported kitty color protocol key: {f}",
-                                    .{key},
-                                );
-                                continue;
-                            },
-                        },
+                    const target = key.oscTarget() orelse {
+                        log.warn("ignoring unsupported kitty color protocol key: {f}", .{key});
+                        continue;
                     };
-
+                    if (target == .palette) self.terminal.flags.dirty.palette = true;
                     // Notify the surface as for OSC 104, 110, 111 and 112.
-                    if (key.oscTarget()) |target| if (color) |c| {
-                        self.surfaceMessageWriter(.{ .color_change = .{
-                            .target = target,
-                            .color = c,
-                            .reset = true,
-                        } });
-                    };
+                    if (resetColor(&self.terminal.colors, target)) |change| {
+                        self.surfaceMessageWriter(.{ .color_change = change });
+                    }
                 },
             }
         }
@@ -2068,6 +1991,120 @@ fn osc7Host(
     return component.toRaw(buffer) catch |err| switch (err) {
         error.NoSpaceLeft => error.NameTooLong,
     };
+}
+
+/// Sets a color for a program and gives its report for the surface, or null
+/// for a color that the terminal does not store.
+fn setColor(
+    colors: *terminal.Terminal.Colors,
+    target: terminal.osc.color.Target,
+    color: terminal.color.RGB,
+) ?apprt.surface.Message.ColorChange {
+    switch (target) {
+        .palette => |i| colors.palette.set(i, color),
+        .dynamic => |dynamic| switch (dynamic) {
+            .foreground => colors.foreground.set(color),
+            .background => colors.background.set(color),
+            .cursor => colors.cursor.set(color),
+            else => return null,
+        },
+        .special => return null,
+    }
+    return .{ .target = target, .color = color };
+}
+
+/// Resets a color that a program set and gives the report of the reset for
+/// the surface: the default color, with `reset`. It gives null for a color
+/// that the terminal does not store, and for a color with no default (the
+/// cursor with no `cursor-color`).
+fn resetColor(
+    colors: *terminal.Terminal.Colors,
+    target: terminal.osc.color.Target,
+) ?apprt.surface.Message.ColorChange {
+    const color: ?terminal.color.RGB = switch (target) {
+        .palette => |i| palette: {
+            colors.palette.reset(i);
+            break :palette colors.palette.current[i];
+        },
+        .dynamic => |dynamic| switch (dynamic) {
+            .foreground => foreground: {
+                colors.foreground.reset();
+                break :foreground colors.foreground.default;
+            },
+            .background => background: {
+                colors.background.reset();
+                break :background colors.background.default;
+            },
+            .cursor => cursor: {
+                colors.cursor.reset();
+                break :cursor colors.cursor.default;
+            },
+            else => null,
+        },
+        .special => null,
+    };
+    return .{ .target = target, .color = color orelse return null, .reset = true };
+}
+
+test "color report: a reset gives the default color with reset" {
+    const testing = std.testing;
+    var colors: terminal.Terminal.Colors = .default;
+    colors.background = .init(.{ .r = 1, .g = 2, .b = 3 });
+    colors.background.set(.{ .r = 0x20, .g = 0xa0, .b = 0x40 });
+
+    const change = resetColor(&colors, .{ .dynamic = .background }).?;
+    try testing.expect(change.reset);
+    try testing.expectEqual(terminal.color.RGB{ .r = 1, .g = 2, .b = 3 }, change.color);
+    try testing.expectEqualDeep(terminal.osc.color.Target{ .dynamic = .background }, change.target);
+    try testing.expectEqual(null, colors.background.override);
+}
+
+test "color report: a reset of a color with no default gives no report" {
+    const testing = std.testing;
+    var colors: terminal.Terminal.Colors = .default;
+    colors.cursor.set(.{ .r = 0xff, .g = 0, .b = 0 });
+
+    try testing.expectEqual(null, resetColor(&colors, .{ .dynamic = .cursor }));
+    try testing.expectEqual(null, colors.cursor.override);
+}
+
+test "color report: a palette reset gives the original entry with reset" {
+    const testing = std.testing;
+    var colors: terminal.Terminal.Colors = .default;
+    const original = colors.palette.current[1];
+    colors.palette.set(1, .{ .r = 0x20, .g = 0x40, .b = 0xe0 });
+
+    const change = resetColor(&colors, .{ .palette = 1 }).?;
+    try testing.expect(change.reset);
+    try testing.expectEqual(original, change.color);
+    try testing.expect(!colors.palette.mask.isSet(1));
+}
+
+test "color report: a set gives the color with no reset" {
+    const testing = std.testing;
+    var colors: terminal.Terminal.Colors = .default;
+    const color: terminal.color.RGB = .{ .r = 0x20, .g = 0xa0, .b = 0x40 };
+
+    const change = setColor(&colors, .{ .dynamic = .background }, color).?;
+    try testing.expect(!change.reset);
+    try testing.expectEqual(color, change.color);
+    try testing.expectEqual(color, colors.background.override.?);
+    try testing.expectEqual(null, setColor(&colors, .{ .dynamic = .pointer_foreground }, color));
+}
+
+test "color report: a kitty set and reset of the background report as OSC 11 and 111" {
+    const testing = std.testing;
+    var colors: terminal.Terminal.Colors = .default;
+    colors.background = .init(.{ .r = 1, .g = 2, .b = 3 });
+    const target = (terminal.kitty.color.Kind{ .special = .background }).oscTarget().?;
+    const color: terminal.color.RGB = .{ .r = 0x20, .g = 0xa0, .b = 0x40 };
+
+    const set = setColor(&colors, target, color).?;
+    try testing.expect(!set.reset);
+    try testing.expectEqual(color, set.color);
+    const reset = resetColor(&colors, target).?;
+    try testing.expect(reset.reset);
+    try testing.expectEqual(terminal.color.RGB{ .r = 1, .g = 2, .b = 3 }, reset.color);
 }
 
 test "osc7Host accepts hostnames that are not RFC 1123" {

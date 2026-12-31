@@ -69,10 +69,9 @@ pub const Kind = union(enum) {
         };
     }
 
-    /// The color that an OSC color change names for this key, or null for a
-    /// special color that the terminal does not store, so that a change of
-    /// the kitty protocol (OSC 21) reaches the apprt as an OSC 4, 10, 11 or
-    /// 12 change does.
+    /// The OSC color target of this key, or null if the terminal does not
+    /// store the color. OSC 21 uses it to report a change as OSC 4, 10, 11
+    /// and 12 do.
     pub fn oscTarget(self: Kind) ?terminal.osc.color.Target {
         return switch (self) {
             .palette => |p| .{ .palette = p },

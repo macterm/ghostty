@@ -18,8 +18,7 @@ pub const Message = union(enum) {
         target: terminal.osc.color.Target,
         color: terminal.color.RGB,
 
-        /// A program reset the color, so `color` is the default color and
-        /// no color of the program.
+        /// A program reset the color, so `color` is the default color.
         reset: bool = false,
     };
 
