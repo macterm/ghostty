@@ -933,6 +933,8 @@ typedef struct {
   uint8_t r;
   uint8_t g;
   uint8_t b;
+  // A program reset the color, so r, g and b are the default color.
+  bool reset;
 } ghostty_action_color_change_s;
 
 // apprt.action.ConfigChange

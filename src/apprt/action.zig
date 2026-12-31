@@ -933,6 +933,10 @@ pub const ColorChange = extern struct {
     r: u8,
     g: u8,
     b: u8,
+
+    /// A program reset the color (OSC 104, 110, 111, 112, or a kitty
+    /// reset), so r, g and b are the default color.
+    reset: bool = false,
 };
 
 pub const ColorKind = enum(c_int) {

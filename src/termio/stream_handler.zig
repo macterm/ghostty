@@ -1726,6 +1726,7 @@ pub const StreamHandler = struct {
                             .color_change = .{
                                 .target = target,
                                 .color = self.terminal.colors.palette.current[i],
+                                .reset = true,
                             },
                         });
                     },
@@ -1737,6 +1738,7 @@ pub const StreamHandler = struct {
                                 self.surfaceMessageWriter(.{ .color_change = .{
                                     .target = target,
                                     .color = c,
+                                    .reset = true,
                                 } });
                             }
                         },
@@ -1747,6 +1749,7 @@ pub const StreamHandler = struct {
                                 self.surfaceMessageWriter(.{ .color_change = .{
                                     .target = target,
                                     .color = c,
+                                    .reset = true,
                                 } });
                             }
                         },
@@ -1757,6 +1760,7 @@ pub const StreamHandler = struct {
                                 self.surfaceMessageWriter(.{ .color_change = .{
                                     .target = target,
                                     .color = c,
+                                    .reset = true,
                                 } });
                             }
                         },
@@ -1784,6 +1788,7 @@ pub const StreamHandler = struct {
                             .color_change = .{
                                 .target = .{ .palette = @intCast(i) },
                                 .color = self.terminal.colors.palette.current[i],
+                                .reset = true,
                             },
                         });
                     }
@@ -1954,43 +1959,74 @@ pub const StreamHandler = struct {
                         .{ key, color.r, color.g, color.b },
                     );
                 },
-                .set => |v| switch (v.key) {
-                    .palette => |palette| {
-                        self.terminal.flags.dirty.palette = true;
-                        self.terminal.colors.palette.set(palette, v.color);
-                    },
-
-                    .special => |special| switch (special) {
-                        .foreground => self.terminal.colors.foreground.set(v.color),
-                        .background => self.terminal.colors.background.set(v.color),
-                        .cursor => self.terminal.colors.cursor.set(v.color),
-                        else => {
-                            log.warn(
-                                "ignoring unsupported kitty color protocol key: {f}",
-                                .{v.key},
-                            );
-                            continue;
+                .set => |v| {
+                    switch (v.key) {
+                        .palette => |palette| {
+                            self.terminal.flags.dirty.palette = true;
+                            self.terminal.colors.palette.set(palette, v.color);
                         },
-                    },
+
+                        .special => |special| switch (special) {
+                            .foreground => self.terminal.colors.foreground.set(v.color),
+                            .background => self.terminal.colors.background.set(v.color),
+                            .cursor => self.terminal.colors.cursor.set(v.color),
+                            else => {
+                                log.warn(
+                                    "ignoring unsupported kitty color protocol key: {f}",
+                                    .{v.key},
+                                );
+                                continue;
+                            },
+                        },
+                    }
+
+                    // Notify the surface as for OSC 4, 10, 11 and 12.
+                    if (v.key.oscTarget()) |target| {
+                        self.surfaceMessageWriter(.{ .color_change = .{
+                            .target = target,
+                            .color = v.color,
+                        } });
+                    }
                 },
-                .reset => |key| switch (key) {
-                    .palette => |palette| {
-                        self.terminal.flags.dirty.palette = true;
-                        self.terminal.colors.palette.reset(palette);
-                    },
-
-                    .special => |special| switch (special) {
-                        .foreground => self.terminal.colors.foreground.reset(),
-                        .background => self.terminal.colors.background.reset(),
-                        .cursor => self.terminal.colors.cursor.reset(),
-                        else => {
-                            log.warn(
-                                "ignoring unsupported kitty color protocol key: {f}",
-                                .{key},
-                            );
-                            continue;
+                .reset => |key| {
+                    const color: ?terminal.color.RGB = switch (key) {
+                        .palette => |palette| color: {
+                            self.terminal.flags.dirty.palette = true;
+                            self.terminal.colors.palette.reset(palette);
+                            break :color self.terminal.colors.palette.current[palette];
                         },
-                    },
+
+                        .special => |special| switch (special) {
+                            .foreground => color: {
+                                self.terminal.colors.foreground.reset();
+                                break :color self.terminal.colors.foreground.default;
+                            },
+                            .background => color: {
+                                self.terminal.colors.background.reset();
+                                break :color self.terminal.colors.background.default;
+                            },
+                            .cursor => color: {
+                                self.terminal.colors.cursor.reset();
+                                break :color self.terminal.colors.cursor.default;
+                            },
+                            else => {
+                                log.warn(
+                                    "ignoring unsupported kitty color protocol key: {f}",
+                                    .{key},
+                                );
+                                continue;
+                            },
+                        },
+                    };
+
+                    // Notify the surface as for OSC 104, 110, 111 and 112.
+                    if (key.oscTarget()) |target| if (color) |c| {
+                        self.surfaceMessageWriter(.{ .color_change = .{
+                            .target = target,
+                            .color = c,
+                            .reset = true,
+                        } });
+                    };
                 },
             }
         }

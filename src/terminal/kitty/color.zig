@@ -69,6 +69,22 @@ pub const Kind = union(enum) {
         };
     }
 
+    /// The color that an OSC color change names for this key, or null for a
+    /// special color that the terminal does not store, so that a change of
+    /// the kitty protocol (OSC 21) reaches the apprt as an OSC 4, 10, 11 or
+    /// 12 change does.
+    pub fn oscTarget(self: Kind) ?terminal.osc.color.Target {
+        return switch (self) {
+            .palette => |p| .{ .palette = p },
+            .special => |special| switch (special) {
+                .foreground => .{ .dynamic = .foreground },
+                .background => .{ .dynamic = .background },
+                .cursor => .{ .dynamic = .cursor },
+                else => null,
+            },
+        };
+    }
+
     pub fn format(
         self: Kind,
         writer: *std.Io.Writer,
@@ -105,4 +121,25 @@ test "OSC: kitty color protocol kind string" {
     try testing.expect((Kind{ .palette = 42 }).hasTerminalQueryColor());
     try testing.expect((Kind{ .special = .foreground }).hasTerminalQueryColor());
     try testing.expect(!(Kind{ .special = .selection_background }).hasTerminalQueryColor());
+}
+
+test "OSC: kitty color target" {
+    const testing = std.testing;
+    try testing.expectEqualDeep(
+        terminal.osc.color.Target{ .palette = 42 },
+        (Kind{ .palette = 42 }).oscTarget().?,
+    );
+    try testing.expectEqualDeep(
+        terminal.osc.color.Target{ .dynamic = .foreground },
+        (Kind{ .special = .foreground }).oscTarget().?,
+    );
+    try testing.expectEqualDeep(
+        terminal.osc.color.Target{ .dynamic = .background },
+        (Kind{ .special = .background }).oscTarget().?,
+    );
+    try testing.expectEqualDeep(
+        terminal.osc.color.Target{ .dynamic = .cursor },
+        (Kind{ .special = .cursor }).oscTarget().?,
+    );
+    try testing.expectEqual(null, (Kind{ .special = .selection_background }).oscTarget());
 }
