@@ -1,0 +1,129 @@
+From 8d68650b22c622544fa9d34f0b37b4564ad4a23f Mon Sep 17 00:00:00 2001
+From: Ethan Lee <ethantlee21@gmail.com>
+Date: Fri, 25 Dec 2026 03:01:27 +0900
+Subject: [PATCH] renderer: clip the picture of a screen smaller than its
+ padding
+
+The projection was made from the size of the terminal, which is the
+screen without its padding and stops at zero. When the two paddings of
+an axis were larger than the screen, the projection had the width of the
+paddings and not the width of the target, so the text was pressed thin.
+The cell backgrounds use pixel positions and were right, so the text did
+not agree with them.
+
+Make the projection from the screen and the left and top padding. It is
+the same as before when the padding fits.
+---
+ src/renderer/generic.zig | 10 +-------
+ src/renderer/size.zig    | 50 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 51 insertions(+), 9 deletions(-)
+
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 66a7308ff..8f98d31a3 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -10,7 +10,6 @@ const inputpkg = @import("../input.zig");
+ const os = @import("../os/main.zig");
+ const terminal = @import("../terminal/main.zig");
+ const renderer = @import("../renderer.zig");
+-const math = @import("../math.zig");
+ const Surface = @import("../Surface.zig");
+ const link = @import("link.zig");
+ const cellpkg = @import("cell.zig");
+@@ -3887,8 +3886,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         ///
+         /// Caller must hold the draw mutex.
+         fn updateScreenSizeUniforms(self: *Self) void {
+-            const terminal_size = self.size.terminal();
+-
+             // Blank space around the grid.
+             const blank: renderer.Padding = self.size.screen.blankPadding(
+                 self.size.padding,
+@@ -3903,12 +3900,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             ).add(self.size.padding);
+ 
+             // Setup our uniforms
+-            self.uniforms.projection_matrix = @bitCast(math.ortho2d(
+-                -1 * @as(f32, @floatFromInt(self.size.padding.left)),
+-                @floatFromInt(terminal_size.width + self.size.padding.right),
+-                @floatFromInt(terminal_size.height + self.size.padding.bottom),
+-                -1 * @as(f32, @floatFromInt(self.size.padding.top)),
+-            ));
++            self.uniforms.projection_matrix = @bitCast(self.size.projection());
+             self.uniforms.grid_padding = .{
+                 @floatFromInt(blank.top),
+                 @floatFromInt(blank.right),
+diff --git a/src/renderer/size.zig b/src/renderer/size.zig
+index 6cf05f58a..edbfd7630 100644
+--- a/src/renderer/size.zig
++++ b/src/renderer/size.zig
+@@ -1,5 +1,6 @@
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
++const math = @import("../math.zig");
+ const terminal_size = @import("../terminal/size.zig");
+ 
+ const log = std.log.scoped(.renderer_size);
+@@ -43,6 +44,19 @@ pub const Size = struct {
+         return self.screen.subPadding(self.padding);
+     }
+ 
++    /// The projection that draws terminal space (see Coordinate) on a target
++    /// with the size of the screen. One unit is always one pixel, so a screen
++    /// that is smaller than its padding clips the terminal. Do not make this
++    /// from terminal(): that size stops at zero, and the picture is then
++    /// scaled.
++    pub fn projection(self: Size) math.Mat {
++        const left: f32 = @floatFromInt(self.padding.left);
++        const top: f32 = @floatFromInt(self.padding.top);
++        const width: f32 = @floatFromInt(self.screen.width);
++        const height: f32 = @floatFromInt(self.screen.height);
++        return math.ortho2d(-left, width - left, height - top, -top);
++    }
++
+     /// Set the padding to be balanced around the grid. The balanced
+     /// padding is calculated AFTER the explicit padding is taken
+     /// into account.
+@@ -363,6 +377,42 @@ test "Size.balancePadding true shifts excess top to bottom" {
+     try testing.expectEqual(@as(u32, 20), size.padding.bottom);
+ }
+ 
++test "window padding: the projection never scales the picture" {
++    const testing = std.testing;
++
++    const padding: Padding = .{ .top = 50, .bottom = 90, .left = 80, .right = 60 };
++    const screens: []const ScreenSize = &.{
++        // Room for the padding.
++        .{ .width = 600, .height = 500 },
++        // Narrower than the padding, then lower.
++        .{ .width = 120, .height = 500 },
++        .{ .width = 600, .height = 120 },
++        // Smaller than the left and the top padding.
++        .{ .width = 40, .height = 30 },
++    };
++    const points: []const [2]f32 = &.{ .{ 0, 0 }, .{ 19, 42 } };
++
++    for (screens) |screen| {
++        const size: Size = .{
++            .screen = screen,
++            .cell = .{ .width = 19, .height = 42 },
++            .padding = padding,
++        };
++        const m = size.projection();
++        const width: f32 = @floatFromInt(screen.width);
++        const height: f32 = @floatFromInt(screen.height);
++        for (points) |point| {
++            // The clip space is -1 to 1, with y up.
++            const clip_x = m[0][0] * point[0] + m[3][0];
++            const clip_y = m[1][1] * point[1] + m[3][1];
++            const x = (clip_x + 1) / 2 * width;
++            const y = (1 - clip_y) / 2 * height;
++            try testing.expectApproxEqAbs(80 + point[0], x, 0.01);
++            try testing.expectApproxEqAbs(50 + point[1], y, 0.01);
++        }
++    }
++}
++
+ test "Padding balanced on zero" {
+     // On some systems, our screen can be zero-sized for a bit, and we
+     // don't want to end up with negative padding.
