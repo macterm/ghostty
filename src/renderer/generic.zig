@@ -734,6 +734,40 @@ fn IdleTargets(comptime slots: usize) type {
     };
 }
 
+/// Keeps a frame from a target that is still on screen.
+///
+/// The GPU completes a frame before the target of that frame is on screen,
+/// and the swap chain then takes the slot as free. When the main thread or the
+/// window server is late, the turn can come to the target that the screen
+/// shows. A frame that draws to it changes the picture on screen before its
+/// own time, apart from all that an embedder shows with the old picture. So
+/// the frame waits, and a later draw has it.
+///
+/// The wait has an end, because a target can stay on the layer for good: the
+/// layer refuses a frame of another size.
+const TargetWait = struct {
+    /// The longest time that a frame waits.
+    pub const limit_ns: u64 = 100 * std.time.ns_per_ms;
+
+    /// When the frame began to wait, in nanoseconds on the awake clock, or
+    /// null when no frame waits.
+    since: ?u64 = null,
+
+    /// Whether the frame must wait at `now`. `on_screen` tells whether the
+    /// screen can show its target.
+    pub fn wait(self: *TargetWait, on_screen: bool, now: u64) bool {
+        if (on_screen) {
+            const since = self.since orelse now;
+            if (now -| since < limit_ns) {
+                self.since = since;
+                return true;
+            }
+        }
+        self.since = null;
+        return false;
+    }
+};
+
 /// Create a renderer type with the provided graphics API wrapper.
 ///
 /// The graphics API wrapper must provide the interface outlined below.
@@ -893,6 +927,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// while the surface is idle (see `IdleTargets`). Used only where
         /// the graphics API has volatile targets (`purgeable_targets`).
         idle_targets: IdleTargets(SwapChain.buf_count) = .{},
+
+        /// The frame that waits for its target to leave the screen. Used
+        /// only where the graphics API can tell that (`tracks_screen`).
+        target_wait: TargetWait = .{},
 
         /// The focused cursor's motion under `smooth-cursor` or
         /// `cursor-trail` (see `CursorGlide`): null until a cursor has been
@@ -1090,6 +1128,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     global.io(),
                 );
                 for (&self.frames) |*frame| frame.deinit();
+            }
+
+            /// The frame state that `nextFrame` gives next. The GPU can
+            /// still draw to it.
+            pub fn peekFrame(self: *SwapChain) *FrameState {
+                return &self.frames[(self.frame_index + 1) % buf_count];
             }
 
             /// Get the next frame state to draw to. This will wait on the
@@ -2008,7 +2052,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // drawFrame, so a draw wake is all they need.
             const draw_delay: ?u64 = if (self.region_anims.items.len > 0 or
                 self.cursorGlideInFlight() or
-                self.atlas_resync_frames > 0)
+                self.atlas_resync_frames > 0 or
+                self.target_wait.since != null)
                 draw_interval_ms
             else
                 shader_delay;
@@ -2434,6 +2479,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             @hasDecl(Target, "setVolatile") and
             @hasDecl(GraphicsAPI, "shownTarget") and
             @hasDecl(GraphicsAPI, "targetIdentity");
+
+        /// True when the graphics API can tell whether the screen shows a
+        /// target. See `TargetWait`.
+        const tracks_screen =
+            @hasDecl(Target, "isInUse") and
+            @hasDecl(GraphicsAPI, "shownTarget") and
+            @hasDecl(GraphicsAPI, "targetIdentity");
+
+        /// Whether the screen can show `target`. The layer has a target
+        /// before the window server does, and the window server keeps one
+        /// for longer than the layer.
+        fn isOnScreen(self: *const Self, target: *const Target) bool {
+            return self.api.shownTarget() == GraphicsAPI.targetIdentity(target) or
+                target.isInUse();
+        }
 
         fn awakeNanoseconds() u64 {
             const now: std.Io.Timestamp = .now(global.io(), .awake);
@@ -3307,6 +3367,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.api.drawFrameStart();
             defer self.api.drawFrameEnd();
 
+            // Only a draw that waits keeps the wait. Any other way out ends
+            // it, so no animation wake runs for a surface that can't draw.
+            var waits = false;
+            defer if (!waits) {
+                self.target_wait = .{};
+            };
+
             // Retrieve the most up-to-date surface size from the Graphics API
             const surface_size = try self.api.surfaceSize();
 
@@ -3358,6 +3425,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // display link at this point.
                 return true;
             }
+
+            // Draw later when the screen still shows the next target. What
+            // needs the redraw stays set, so the next refresh of the display
+            // draws it, or the animation wake where no display link runs. A
+            // sync draw can't wait: the main thread, which moves the layer to
+            // another target, is in this call. A target that this frame
+            // replaces (another size or config) needs no wait.
+            if (comptime tracks_screen) {
+                const next = swap_chain.peekFrame();
+                const on_screen = !sync and
+                    next.target.width == surface_size.width and
+                    next.target.height == surface_size.height and
+                    next.target_config_modified == self.target_config_modified and
+                    self.isOnScreen(&next.target);
+                waits = self.target_wait.wait(on_screen, awakeNanoseconds());
+                if (waits) return false;
+            }
+
             self.cells_rebuilt = false;
             self.images_rebuilt = false;
 
@@ -5481,6 +5566,31 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+test "TargetWait holds a frame while its target is on screen" {
+    const testing = std.testing;
+    const ms = std.time.ns_per_ms;
+    var w: TargetWait = .{};
+
+    // A target that is not on screen: no wait.
+    try testing.expect(!w.wait(false, 10 * ms));
+    try testing.expect(w.since == null);
+
+    // The frame waits until the target leaves the screen.
+    try testing.expect(w.wait(true, 20 * ms));
+    try testing.expect(w.wait(true, 36 * ms));
+    try testing.expectEqual(@as(?u64, 20 * ms), w.since);
+    try testing.expect(!w.wait(false, 52 * ms));
+    try testing.expect(w.since == null);
+
+    // A target that stays on screen stops the wait at the limit, and the next
+    // frame has a wait of its own.
+    try testing.expect(w.wait(true, 60 * ms));
+    try testing.expect(w.wait(true, 60 * ms + TargetWait.limit_ns - 1));
+    try testing.expect(!w.wait(true, 60 * ms + TargetWait.limit_ns));
+    try testing.expect(w.since == null);
+    try testing.expect(w.wait(true, 61 * ms + TargetWait.limit_ns));
 }
 
 test "PresentedRegions answers with the offsets of the frame on screen" {
