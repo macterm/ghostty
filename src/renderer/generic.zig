@@ -3367,6 +3367,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.api.drawFrameStart();
             defer self.api.drawFrameEnd();
 
+            // Only a draw that waits keeps the wait. Any other way out ends
+            // it, so no animation wake runs for a surface that can't draw.
+            var waits = false;
+            defer if (!waits) {
+                self.target_wait = .{};
+            };
+
             // Retrieve the most up-to-date surface size from the Graphics API
             const surface_size = try self.api.surfaceSize();
 
@@ -3423,11 +3430,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // needs the redraw stays set, so the next refresh of the display
             // draws it, or the animation wake where no display link runs. A
             // sync draw can't wait: the main thread, which moves the layer to
-            // another target, is in this call.
+            // another target, is in this call. A target that this frame
+            // replaces (another size or config) needs no wait.
             if (comptime tracks_screen) {
+                const next = swap_chain.peekFrame();
                 const on_screen = !sync and
-                    self.isOnScreen(&swap_chain.peekFrame().target);
-                if (self.target_wait.wait(on_screen, awakeNanoseconds())) return false;
+                    next.target.width == surface_size.width and
+                    next.target.height == surface_size.height and
+                    next.target_config_modified == self.target_config_modified and
+                    self.isOnScreen(&next.target);
+                waits = self.target_wait.wait(on_screen, awakeNanoseconds());
+                if (waits) return false;
             }
 
             self.cells_rebuilt = false;
