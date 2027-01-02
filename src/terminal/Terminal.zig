@@ -3412,6 +3412,8 @@ pub fn setLeftAndRightMargin(self: *Terminal, left_req: usize, right_req: usize)
 /// height or more keeps nothing on screen and is not a motion.
 fn noteRegionScroll(self: *Terminal, lines: i32) void {
     if (self.screens.active_key != .alternate) return;
+    // The rows that an earlier DL moved have moved again.
+    self.screens.active.region_scrolls.deleted = null;
     const region = self.scrolling_region;
     const height: i32 = @as(i32, region.bottom - region.top) + 1;
     if (lines == 0 or @abs(lines) >= height) return;
@@ -3422,6 +3424,39 @@ fn noteRegionScroll(self: *Terminal, lines: i32) void {
         .right = region.right,
         .lines = lines,
     });
+}
+
+/// Record a DL or an IL of `count` lines at the cursor. An IL that puts back
+/// the rows that the last DL moved makes a scroll of the rows between the two
+/// (see `Screen.RegionScrolls.deleted`), which is noted as `noteRegionScroll`
+/// does. One alone, as an editor does for one line, is not a scroll. IL
+/// before DL loses the lowest rows of the region, so it is not a pair.
+///
+/// The cursor must be in the scrolling region.
+fn noteLineEdit(self: *Terminal, edit: enum { insert, delete }, count: usize) void {
+    if (self.screens.active_key != .alternate) return;
+    const scrolls = &self.screens.active.region_scrolls;
+    const deleted = scrolls.deleted;
+    scrolls.deleted = null;
+
+    const region = self.scrolling_region;
+    const row = self.screens.active.cursor.y;
+    // All the rows to the bottom margin: nothing is left to move.
+    if (count > region.bottom - row + 1) return;
+    const line_edit: Screen.RegionScrolls.LineDelete = .{
+        .row = row,
+        .count = @intCast(count),
+        .top = region.top,
+        .bottom = region.bottom,
+        .left = region.left,
+        .right = region.right,
+    };
+    switch (edit) {
+        .delete => scrolls.deleted = line_edit,
+        .insert => if (deleted) |d| {
+            if (d.pair(line_edit)) |scroll| scrolls.push(scroll);
+        },
+    }
 }
 
 /// Scroll the text down by one row.
@@ -3555,6 +3590,8 @@ pub fn scrollUp(self: *Terminal, count: usize) !void {
     // Move to the top of the scroll region
     self.screens.active.cursorAbsolute(self.scrolling_region.left, self.scrolling_region.top);
     self.deleteLines(count);
+    // This DL is the scroll noted above, not one half of a pair.
+    self.screens.active.region_scrolls.deleted = null;
 }
 
 /// Options for scrolling the viewport of the terminal grid.
@@ -3825,6 +3862,8 @@ pub fn insertLines(self: *Terminal, count: usize) void {
         self.screens.active.cursor.x < self.scrolling_region.left or
         self.screens.active.cursor.x > self.scrolling_region.right) return;
 
+    self.noteLineEdit(.insert, count);
+
     if (comptime build_options.kitty_graphics) {
         // Scrolling dirties the images because it updates their placements pins.
         self.screens.active.kitty_images.markDirty();
@@ -4010,6 +4049,8 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
         self.screens.active.cursor.y > self.scrolling_region.bottom or
         self.screens.active.cursor.x < self.scrolling_region.left or
         self.screens.active.cursor.x > self.scrolling_region.right) return;
+
+    self.noteLineEdit(.delete, count);
 
     if (comptime build_options.kitty_graphics) {
         // Scrolling dirties the images because it updates their placements pins.
@@ -10460,6 +10501,102 @@ test "Terminal: region scroll noted on the alternate screen only" {
     t.screens.active.region_scrolls.clear();
     try t.scrollUp(4);
     try testing.expectEqual(0, t.screens.active.region_scrolls.len);
+}
+
+test "Terminal: region scroll noted for a DL and IL pair" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+
+    const Case = struct {
+        name: []const u8,
+        input: []const u8,
+        /// The scroll that the input is the same as, as margins and SU or SD.
+        same_as: ?[]const u8,
+    };
+    const cases = [_]Case{
+        // Claude Code 2.1.346 scrolls rows 2 to 6 of 8 in this way.
+        .{ .name = "up", .input = "\x1b[2H\x1b[M\x1b[6H\x1b[L", .same_as = "\x1b[2;6r\x1b[S" },
+        .{ .name = "down", .input = "\x1b[6H\x1b[M\x1b[2H\x1b[L", .same_as = "\x1b[2;6r\x1b[T" },
+        .{ .name = "up by two", .input = "\x1b[2H\x1b[2M\x1b[5H\x1b[2L", .same_as = "\x1b[2;6r\x1b[2S" },
+        .{ .name = "down by two", .input = "\x1b[5H\x1b[2M\x1b[2H\x1b[2L", .same_as = "\x1b[2;6r\x1b[2T" },
+        .{ .name = "to the last row", .input = "\x1b[3H\x1b[M\x1b[8H\x1b[L", .same_as = "\x1b[3;8r\x1b[S" },
+        .{ .name = "two pairs", .input = "\x1b[2H\x1b[M\x1b[6H\x1b[L\x1b[2H\x1b[M\x1b[6H\x1b[L", .same_as = "\x1b[2;6r\x1b[2S" },
+        .{ .name = "in margins", .input = "\x1b[2;7r\x1b[3H\x1b[M\x1b[6H\x1b[L", .same_as = "\x1b[3;6r\x1b[S" },
+
+        .{ .name = "DL alone", .input = "\x1b[2H\x1b[M", .same_as = null },
+        .{ .name = "IL alone", .input = "\x1b[2H\x1b[L", .same_as = null },
+        .{ .name = "other count", .input = "\x1b[2H\x1b[2M\x1b[6H\x1b[L", .same_as = null },
+        .{ .name = "same row", .input = "\x1b[4H\x1b[M\x1b[4H\x1b[L", .same_as = null },
+        .{ .name = "IL first", .input = "\x1b[2H\x1b[L\x1b[6H\x1b[M", .same_as = null },
+        .{ .name = "other margins", .input = "\x1b[2H\x1b[M\x1b[1;7r\x1b[6H\x1b[L", .same_as = null },
+        .{ .name = "more lines than rows", .input = "\x1b[7H\x1b[9M\x1b[2H\x1b[9L", .same_as = null },
+    };
+    const rows = "r1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7\r\nr8";
+
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var t = try init(io_impl, alloc, .{ .rows = 8, .cols = 4 });
+        defer t.deinit(alloc);
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice("\x1b[?1049h\x1b[H" ++ rows);
+        s.nextSlice(case.input);
+        const got = t.screens.active.region_scrolls.slice();
+
+        const same_as = case.same_as orelse {
+            try testing.expectEqual(0, got.len);
+            continue;
+        };
+        // The same note, and the same screen, as the scroll itself.
+        var want = try init(io_impl, alloc, .{ .rows = 8, .cols = 4 });
+        defer want.deinit(alloc);
+        var ws = want.vtStream();
+        defer ws.deinit();
+        ws.nextSlice("\x1b[?1049h\x1b[H" ++ rows);
+        ws.nextSlice(same_as);
+        try testing.expectEqualSlices(
+            Screen.RegionScroll,
+            want.screens.active.region_scrolls.slice(),
+            got,
+        );
+        const got_str = try t.plainString(alloc);
+        defer alloc.free(got_str);
+        const want_str = try want.plainString(alloc);
+        defer alloc.free(want_str);
+        try testing.expectEqualStrings(want_str, got_str);
+    }
+}
+
+test "Terminal: region scroll noted one time for SU, and a pair only in one frame" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .rows = 8, .cols = 4 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // The primary screen notes no scroll.
+    s.nextSlice("\x1b[2H\x1b[M\x1b[6H\x1b[L");
+    try testing.expectEqual(0, t.screens.active.region_scrolls.len);
+
+    // SU deletes lines itself. An IL after it is not its pair.
+    s.nextSlice("\x1b[?1049h\x1b[2;6r\x1b[S\x1b[5H\x1b[L");
+    const scrolls = &t.screens.active.region_scrolls;
+    try testing.expectEqual(1, scrolls.len);
+    try testing.expectEqual(1, scrolls.slice()[0].lines);
+
+    // A scroll between the two moves the rows of the DL.
+    scrolls.clear();
+    s.nextSlice("\x1b[r\x1b[2H\x1b[M\x1b[S\x1b[6H\x1b[L");
+    try testing.expectEqual(1, scrolls.len);
+    try testing.expectEqual(0, scrolls.slice()[0].top);
+
+    // The renderer took a frame between the two.
+    scrolls.clear();
+    s.nextSlice("\x1b[2H\x1b[M");
+    scrolls.clear();
+    s.nextSlice("\x1b[6H\x1b[L");
+    try testing.expectEqual(0, scrolls.len);
 }
 
 test "Terminal: scrollUp simple" {

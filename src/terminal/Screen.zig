@@ -235,10 +235,11 @@ pub const Cursor = struct {
 
 /// Saved cursor state.
 /// A scroll of a rectangle of the screen by whole rows: DECSTBM (and
-/// DECSLRM) margins scrolled by SU/SD or by IND/RI at the margin. `lines`
-/// is positive when the content moved up (SU), negative when it moved down,
-/// and is always smaller than the region's height: a scroll that keeps
-/// nothing is a clear and is not recorded.
+/// DECSLRM) margins scrolled by SU/SD or by IND/RI at the margin, or DL and
+/// IL in a pair (see `RegionScrolls.deleted`). `lines` is positive when the
+/// content moved up (SU), negative when it moved down, and is always smaller
+/// than the region's height: a scroll that keeps nothing is a clear and is
+/// not recorded.
 pub const RegionScroll = struct {
     top: size.CellCountInt,
     bottom: size.CellCountInt,
@@ -262,6 +263,43 @@ pub const RegionScrolls = struct {
     items: [capacity]RegionScroll = undefined,
     len: u8 = 0,
 
+    /// The last DL, until an IL pairs with it. A program can scroll some
+    /// rows with no margins: it deletes lines at one end of them and
+    /// inserts as many at the other end, and the rows past them end where
+    /// they were. `clear` drops it, so a pair is always of one frame: a DL
+    /// that a frame has shown alone is not a part of a scroll.
+    deleted: ?LineDelete = null,
+
+    /// `count` lines deleted at `row`, within these margins.
+    pub const LineDelete = struct {
+        row: size.CellCountInt,
+        count: size.CellCountInt,
+        top: size.CellCountInt,
+        bottom: size.CellCountInt,
+        left: size.CellCountInt,
+        right: size.CellCountInt,
+
+        /// The scroll that this DL and then an IL (`inserted`, in the same
+        /// form) make together, or null if they are not one. With the same
+        /// count, the rows from the upper of the two to the last inserted
+        /// or deleted line of the lower one move, and no other row does.
+        pub fn pair(self: LineDelete, inserted: LineDelete) ?RegionScroll {
+            if (self.count != inserted.count or self.row == inserted.row) return null;
+            if (self.top != inserted.top or self.bottom != inserted.bottom or
+                self.left != inserted.left or self.right != inserted.right) return null;
+            const up = self.row < inserted.row;
+            const lower = @max(self.row, inserted.row);
+            const lines: i32 = self.count;
+            return .{
+                .top = @min(self.row, inserted.row),
+                .bottom = lower + (self.count - 1),
+                .left = self.left,
+                .right = self.right,
+                .lines = if (up) lines else -lines,
+            };
+        }
+    };
+
     pub fn push(self: *RegionScrolls, region_scroll: RegionScroll) void {
         if (region_scroll.lines == 0) return;
         for (self.items[0..self.len]) |*existing| {
@@ -281,6 +319,7 @@ pub const RegionScrolls = struct {
 
     pub fn clear(self: *RegionScrolls) void {
         self.len = 0;
+        self.deleted = null;
     }
 };
 
