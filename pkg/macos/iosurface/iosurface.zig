@@ -106,13 +106,6 @@ pub const IOSurface = opaque {
         return @fromBackingInt(old);
     }
 
-    /// Whether a process uses the surface now. Core Animation and the window
-    /// server count as users of a surface from the commit that shows it until
-    /// another one is on screen.
-    pub inline fn isInUse(self: *IOSurface) bool {
-        return c.IOSurfaceIsInUse(@ptrCast(self)) != 0;
-    }
-
     pub inline fn lock(self: *IOSurface) void {
         c.IOSurfaceLock(
             @ptrCast(self),
