@@ -94,6 +94,7 @@ jobs:
       # noted", "RenderState Shift", "RenderState smooth scroll offset",
       # "RenderState geometry pad", "RenderState resolveShift" and
       # "RenderState RegionShifts" cover patch 0005 (smooth scroll).
+      # "region scroll noted" also covers patch 0041 (a scroll by DL and IL).
       # "window padding:" covers patch 0037 (a large padding does not scale the
       # picture) and patch 0035 (a config update gives an open
       # surface its new padding).
