@@ -35,7 +35,7 @@ pub const custom_shader_target: shadertoy.Target = .msl;
 pub const custom_shader_y_is_down = true;
 
 /// Triple buffering.
-pub const swap_chain_count = 3;
+pub const swap_chain_count = 4;
 
 const log = std.log.scoped(.metal);
 
