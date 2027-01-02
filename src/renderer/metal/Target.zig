@@ -111,12 +111,6 @@ pub fn setVolatile(self: *Self, v: bool) void {
     _ = self.surface.setPurgeable(if (v) .@"volatile" else .non_volatile);
 }
 
-/// Whether the window server can still read this target for the screen. This
-/// is so for some time after the layer got another target.
-pub fn isInUse(self: *const Self) bool {
-    return self.surface.isInUse();
-}
-
 pub fn deinit(self: *Self) void {
     self.surface.deinit();
     self.texture.release();
